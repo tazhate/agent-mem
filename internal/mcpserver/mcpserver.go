@@ -11,9 +11,11 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"reflect"
 	"strings"
 	"time"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/tazhate/agent-mem/internal/config"
@@ -56,6 +58,22 @@ type WorkIn struct {
 	IncludeClosed bool           `json:"include_closed,omitempty" jsonschema:"when reading, also show done and dropped items"`
 }
 
+// inputSchema infers the schema for In but types slices as plain "array": the default
+// ["null","array"] union confuses some providers into sending the list as a JSON string.
+func inputSchema[In any]() *jsonschema.Schema {
+	array := func(item string) *jsonschema.Schema {
+		return &jsonschema.Schema{Type: "array", Items: &jsonschema.Schema{Type: item}}
+	}
+	s, err := jsonschema.For[In](&jsonschema.ForOptions{TypeSchemas: map[reflect.Type]*jsonschema.Schema{
+		reflect.TypeFor[[]string](): array("string"),
+		reflect.TypeFor[[]int64]():  array("integer"),
+	}})
+	if err != nil {
+		panic(err)
+	}
+	return s
+}
+
 const instructions = `amem is persistent memory across sessions and agents.
 Injected context lines look like "#123 type: title (~Nt)" where ~Nt is the cost of the full record.
 Fetch full records with memory_get only for ids that matter to the current task.
@@ -67,7 +85,7 @@ Track multi-step work with work_state.`
 func New(call Caller, cwd string) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "amem", Version: daemon.Version}, &mcp.ServerOptions{Instructions: instructions})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "memory_search", Description: "Search memory of past sessions. Returns an index: id, date, type, title, token cost. Fetch details with memory_get.", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
+	mcp.AddTool(s, &mcp.Tool{Name: "memory_search", InputSchema: inputSchema[SearchIn](), Description: "Search memory of past sessions. Returns an index: id, date, type, title, token cost. Fetch details with memory_get.", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
 		func(ctx context.Context, req *mcp.CallToolRequest, in SearchIn) (*mcp.CallToolResult, any, error) {
 			p := daemon.SearchParams{Query: in.Query, Types: in.Types, Limit: in.Limit}
 			switch in.Project {
@@ -91,7 +109,7 @@ func New(call Caller, cwd string) *mcp.Server {
 			return text(b.String()), nil, nil
 		})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "memory_get", Description: "Fetch full memory records by id.", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
+	mcp.AddTool(s, &mcp.Tool{Name: "memory_get", InputSchema: inputSchema[GetIn](), Description: "Fetch full memory records by id.", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true}},
 		func(ctx context.Context, req *mcp.CallToolRequest, in GetIn) (*mcp.CallToolResult, any, error) {
 			var mems []*store.Memory
 			if err := call(daemon.OpGet, daemon.GetParams{IDs: in.IDs}, &mems); err != nil {
@@ -117,7 +135,7 @@ func New(call Caller, cwd string) *mcp.Server {
 			return text(b.String()), nil, nil
 		})
 
-	mcp.AddTool(s, &mcp.Tool{Name: "memory_save", Description: "Save something worth remembering in future sessions."},
+	mcp.AddTool(s, &mcp.Tool{Name: "memory_save", InputSchema: inputSchema[SaveIn](), Description: "Save something worth remembering in future sessions."},
 		func(ctx context.Context, req *mcp.CallToolRequest, in SaveIn) (*mcp.CallToolResult, any, error) {
 			var out map[string]any
 			err := call(daemon.OpSave, daemon.SaveParams{Text: in.Text, Title: in.Title, Type: in.Type, Global: in.Global, Files: in.Files, Cwd: cwd}, &out)
