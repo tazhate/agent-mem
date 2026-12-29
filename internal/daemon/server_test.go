@@ -633,6 +633,55 @@ func TestStartSummaryDisplay(t *testing.T) {
 	}
 }
 
+func TestSaveAndWorkByProjectName(t *testing.T) {
+	s, repo := newServer(t, "on")
+	ctx := t.Context()
+	want, _, err := s.projectFor(ctx, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	var out map[string]any
+	if err := s.CallLocal(ctx, OpSave, SaveParams{Text: "note", Cwd: home, Project: "repo"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	var lists []store.WorkList
+	if err := s.CallLocal(ctx, OpWorkW, WorkParams{List: "l", Fields: map[string]any{"task": "x"}, Cwd: home, Project: "repo"}, &lists); err != nil {
+		t.Fatal(err)
+	}
+	if len(lists) != 1 || lists[0].UpdatedAt == 0 {
+		t.Fatalf("lists = %+v", lists)
+	}
+	var mem, work int64
+	if err := s.st.DB().QueryRow(`SELECT (SELECT project_id FROM memories), (SELECT project_id FROM work_entries)`).Scan(&mem, &work); err != nil {
+		t.Fatal(err)
+	}
+	if mem != want || work != want {
+		t.Fatalf("memory in %d, work in %d, want %d", mem, work, want)
+	}
+	if err := s.CallLocal(ctx, OpSave, SaveParams{Text: "n2", Cwd: home, Project: "nope"}, &out); err == nil {
+		t.Fatal("unknown project accepted")
+	}
+	if err := s.CallLocal(ctx, OpSave, SaveParams{Text: "n5", Global: true, Project: "repo"}, &out); err == nil {
+		t.Fatal("global together with project accepted")
+	}
+	if _, err := s.st.EnsureProject(ctx, "legacy:repo", "repo", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.ownProject(ctx, home, "repo"); err != nil || got != want {
+		t.Fatalf("name shared with an imported twin: %d, %v; want %d", got, err, want)
+	}
+	if _, err := s.st.EnsureProject(ctx, "/other/repo", "repo", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CallLocal(ctx, OpSave, SaveParams{Text: "n3", Cwd: home, Project: "repo"}, &out); err == nil || !strings.Contains(err.Error(), "/other/repo") {
+		t.Fatalf("ambiguous name: %v", err)
+	}
+	if err := s.CallLocal(ctx, OpSave, SaveParams{Text: "n4", Cwd: home, Project: "/other/repo"}, &out); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRunAnswersWhileSpoolDrains(t *testing.T) {
 	s, repo := newServer(t, "on")
 	ev := func(kind event.Kind, ts int64) *event.Event {

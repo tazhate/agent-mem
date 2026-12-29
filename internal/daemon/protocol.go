@@ -131,6 +131,8 @@ type SaveParams struct {
 	Global bool     `json:"global,omitempty"`
 	Cwd    string   `json:"cwd,omitempty"`
 	Files  []string `json:"files,omitempty"`
+	// Project is an existing project name or key; it wins over Cwd.
+	Project string `json:"project,omitempty"`
 }
 
 type WorkParams struct {
@@ -138,4 +140,6 @@ type WorkParams struct {
 	Fields        map[string]any `json:"fields,omitempty"`
 	Cwd           string         `json:"cwd,omitempty"`
 	IncludeClosed bool           `json:"include_closed,omitempty"`
+	// Project is an existing project name or key; it wins over Cwd.
+	Project string `json:"project,omitempty"`
 }
