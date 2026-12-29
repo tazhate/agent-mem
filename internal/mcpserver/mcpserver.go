@@ -3,15 +3,19 @@
 package mcpserver
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -45,17 +49,19 @@ type TimelineIn struct {
 }
 
 type SaveIn struct {
-	Text   string   `json:"text" jsonschema:"what to remember: a decision, gotcha, preference or fact worth keeping"`
-	Title  string   `json:"title,omitempty" jsonschema:"short title, default is the first line"`
-	Type   string   `json:"type,omitempty" jsonschema:"decision, bugfix, gotcha, change, discovery, preference or todo"`
-	Global bool     `json:"global,omitempty" jsonschema:"true for user preferences and rules that apply in every project"`
-	Files  []string `json:"files,omitempty" jsonschema:"related file paths"`
+	Text    string   `json:"text" jsonschema:"what to remember: a decision, gotcha, preference or fact worth keeping"`
+	Title   string   `json:"title,omitempty" jsonschema:"short title, default is the first line"`
+	Type    string   `json:"type,omitempty" jsonschema:"decision, bugfix, gotcha, change, discovery, preference or todo"`
+	Global  bool     `json:"global,omitempty" jsonschema:"true for user preferences and rules that apply in every project"`
+	Files   []string `json:"files,omitempty" jsonschema:"related file paths"`
+	Project string   `json:"project,omitempty" jsonschema:"name of an existing project; default is the current project"`
 }
 
 type WorkIn struct {
 	List          string         `json:"list,omitempty" jsonschema:"list name, e.g. 'release'; required when writing"`
 	Fields        map[string]any `json:"fields,omitempty" jsonschema:"to write: {task, status: todo|doing|done|dropped, ...}; omit to read"`
 	IncludeClosed bool           `json:"include_closed,omitempty" jsonschema:"when reading, also show done and dropped items"`
+	Project       string         `json:"project,omitempty" jsonschema:"name of an existing project; default is the current project"`
 }
 
 // inputSchema infers the schema for In but types slices as plain "array": the default
@@ -81,7 +87,18 @@ Search with memory_search before re-investigating something that may have been s
 Save durable knowledge with memory_save: decisions with their reason, gotchas, user preferences (global).
 Track multi-step work with work_state.`
 
-// New builds the MCP server. cwd scopes project-relative calls.
+// metaCwd is the _meta key with the caller's working directory. A daemon-style client (dumb-code)
+// starts one MCP process for the sessions of every project, so the process cwd says nothing.
+const metaCwd = "dumb-code/cwd"
+
+func callCwd(req *mcp.CallToolRequest, fallback string) string {
+	if cwd, ok := req.Params.Meta[metaCwd].(string); ok && filepath.IsAbs(cwd) {
+		return cwd
+	}
+	return fallback
+}
+
+// New builds the MCP server. cwd scopes project-relative calls that do not carry their own.
 func New(call Caller, cwd string) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "amem", Version: daemon.Version}, &mcp.ServerOptions{Instructions: instructions})
 
@@ -91,7 +108,7 @@ func New(call Caller, cwd string) *mcp.Server {
 			switch in.Project {
 			case "all":
 			case "":
-				p.Cwd = cwd
+				p.Cwd = callCwd(req, cwd)
 			default:
 				p.Project = in.Project
 			}
@@ -138,7 +155,7 @@ func New(call Caller, cwd string) *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{Name: "memory_save", InputSchema: inputSchema[SaveIn](), Description: "Save something worth remembering in future sessions."},
 		func(ctx context.Context, req *mcp.CallToolRequest, in SaveIn) (*mcp.CallToolResult, any, error) {
 			var out map[string]any
-			err := call(daemon.OpSave, daemon.SaveParams{Text: in.Text, Title: in.Title, Type: in.Type, Global: in.Global, Files: in.Files, Cwd: cwd}, &out)
+			err := call(daemon.OpSave, daemon.SaveParams{Text: in.Text, Title: in.Title, Type: in.Type, Global: in.Global, Files: in.Files, Cwd: callCwd(req, cwd), Project: in.Project}, &out)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -152,8 +169,11 @@ func New(call Caller, cwd string) *mcp.Server {
 			if len(in.Fields) > 0 {
 				op = daemon.OpWorkW
 			}
-			if err := call(op, daemon.WorkParams{List: in.List, Fields: in.Fields, Cwd: cwd, IncludeClosed: in.IncludeClosed}, &lists); err != nil {
+			if err := call(op, daemon.WorkParams{List: in.List, Fields: in.Fields, Cwd: callCwd(req, cwd), IncludeClosed: in.IncludeClosed, Project: in.Project}, &lists); err != nil {
 				return nil, nil, err
+			}
+			if in.List == "" {
+				return text(formatOverview(lists)), nil, nil
 			}
 			return text(formatWork(lists)), nil, nil
 		})
@@ -248,6 +268,49 @@ func FormatMemories(mems []*store.Memory) string {
 	return b.String()
 }
 
+// An overview of all lists stays within these many bytes; asking for one list returns it whole.
+const (
+	maxOverview     = 16_000
+	maxOverviewList = 2_000
+	maxOverviewName = 80
+	maxOtherNames   = 50
+)
+
+// formatOverview renders the most recently updated lists first and only names the ones that do
+// not fit: a project can collect hundreds of lists nobody closed.
+func formatOverview(lists []store.WorkList) string {
+	lists = slices.Clone(lists)
+	slices.SortStableFunc(lists, func(a, b store.WorkList) int { return cmp.Compare(b.UpdatedAt, a.UpdatedAt) })
+	var b strings.Builder
+	for i, l := range lists {
+		s := formatWork(lists[i : i+1])
+		if len(s) > maxOverviewList {
+			s = clip(s, maxOverviewList) + fmt.Sprintf("\n  (cut; read the rest with list=%q)\n", l.List)
+		}
+		if b.Len()+len(s) > maxOverview {
+			rest := lists[i:]
+			fmt.Fprintf(&b, "%d more lists, older; read one with the list parameter:\n", len(rest))
+			for _, o := range rest[:min(len(rest), maxOtherNames)] {
+				b.WriteString("  " + clip(o.List, maxOverviewName) + "\n")
+			}
+			return b.String()
+		}
+		b.WriteString(s)
+	}
+	if b.Len() == 0 {
+		return formatWork(nil)
+	}
+	return b.String()
+}
+
+// clip cuts s to at most n bytes without splitting a rune.
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n], "") + "…"
+}
+
 func formatWork(lists []store.WorkList) string {
 	if len(lists) == 0 {
 		return "no open work"
@@ -255,15 +318,15 @@ func formatWork(lists []store.WorkList) string {
 	var b strings.Builder
 	for _, l := range lists {
 		b.WriteString(l.List)
-		for k, v := range l.State {
-			fmt.Fprintf(&b, " %s=%v", k, v)
+		for _, k := range slices.Sorted(maps.Keys(l.State)) {
+			fmt.Fprintf(&b, " %s=%v", k, l.State[k])
 		}
 		b.WriteString("\n")
 		for _, it := range l.Items {
 			fmt.Fprintf(&b, "  - %s", it.Task)
-			for k, v := range it.Fields {
+			for _, k := range slices.Sorted(maps.Keys(it.Fields)) {
 				if k != "task" {
-					fmt.Fprintf(&b, " %s=%v", k, v)
+					fmt.Fprintf(&b, " %s=%v", k, it.Fields[k])
 				}
 			}
 			b.WriteString("\n")

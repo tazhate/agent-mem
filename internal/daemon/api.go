@@ -43,6 +43,34 @@ func (s *Server) scope(ctx context.Context, cwd, project string) (store.Scope, e
 	return store.Scope{All: true}, nil
 }
 
+// ownProject picks the one project a save or work entry belongs to. Unlike scope it refuses an
+// ambiguous name: a wrong guess would file the record under another repository.
+func (s *Server) ownProject(ctx context.Context, cwd, name string) (int64, error) {
+	if name == "" {
+		id, _, err := s.projectFor(ctx, cwd)
+		return id, err
+	}
+	ids, err := s.st.ProjectsByName(ctx, name)
+	if err != nil {
+		return 0, err
+	}
+	switch len(ids) {
+	case 0:
+		return 0, fmt.Errorf("unknown project %q", name)
+	case 1:
+		return ids[0], nil
+	}
+	keys := make([]string, 0, len(ids))
+	for _, id := range ids {
+		p, err := s.st.ProjectByID(ctx, id)
+		if err != nil {
+			return 0, err
+		}
+		keys = append(keys, p.Key)
+	}
+	return 0, fmt.Errorf("project %q is ambiguous, use one of: %s", name, strings.Join(keys, ", "))
+}
+
 func (s *Server) api(ctx context.Context, op string, raw json.RawMessage) (any, error) {
 	switch op {
 	case OpSearch:
@@ -143,7 +171,7 @@ func (s *Server) api(ctx context.Context, op string, raw json.RawMessage) (any, 
 			m.Title = firstLine(m.Body, 80)
 		}
 		if !p.Global {
-			id, _, err := s.projectFor(ctx, p.Cwd)
+			id, err := s.ownProject(ctx, p.Cwd, p.Project)
 			if err != nil {
 				return nil, err
 			}
@@ -164,7 +192,7 @@ func (s *Server) api(ctx context.Context, op string, raw json.RawMessage) (any, 
 		if p.List == "" || len(p.Fields) == 0 {
 			return nil, errors.New("list and fields are required")
 		}
-		id, _, err := s.projectFor(ctx, p.Cwd)
+		id, err := s.ownProject(ctx, p.Cwd, p.Project)
 		if err != nil {
 			return nil, err
 		}
@@ -185,7 +213,7 @@ func (s *Server) api(ctx context.Context, op string, raw json.RawMessage) (any, 
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		id, _, err := s.projectFor(ctx, p.Cwd)
+		id, err := s.ownProject(ctx, p.Cwd, p.Project)
 		if err != nil {
 			return nil, err
 		}
