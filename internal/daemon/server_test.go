@@ -661,6 +661,15 @@ func TestSaveAndWorkByProjectName(t *testing.T) {
 	if err := s.CallLocal(ctx, OpSave, SaveParams{Text: "n2", Cwd: home, Project: "nope"}, &out); err == nil {
 		t.Fatal("unknown project accepted")
 	}
+	if err := s.CallLocal(ctx, OpSave, SaveParams{Text: "n5", Global: true, Project: "repo"}, &out); err == nil {
+		t.Fatal("global together with project accepted")
+	}
+	if _, err := s.st.EnsureProject(ctx, "legacy:repo", "repo", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.ownProject(ctx, home, "repo"); err != nil || got != want {
+		t.Fatalf("name shared with an imported twin: %d, %v; want %d", got, err, want)
+	}
 	if _, err := s.st.EnsureProject(ctx, "/other/repo", "repo", ""); err != nil {
 		t.Fatal(err)
 	}

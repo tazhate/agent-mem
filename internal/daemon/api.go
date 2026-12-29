@@ -61,12 +61,19 @@ func (s *Server) ownProject(ctx context.Context, cwd, name string) (int64, error
 		return ids[0], nil
 	}
 	keys := make([]string, 0, len(ids))
+	var live []int64
 	for _, id := range ids {
 		p, err := s.st.ProjectByID(ctx, id)
 		if err != nil {
 			return 0, err
 		}
 		keys = append(keys, p.Key)
+		if !strings.HasPrefix(p.Key, "legacy:") {
+			live = append(live, id)
+		}
+	}
+	if len(live) == 1 { // the rest is its imported twin, not adopted yet
+		return live[0], nil
 	}
 	return 0, fmt.Errorf("project %q is ambiguous, use one of: %s", name, strings.Join(keys, ", "))
 }
@@ -146,6 +153,9 @@ func (s *Server) api(ctx context.Context, op string, raw json.RawMessage) (any, 
 		}
 		if strings.TrimSpace(p.Text) == "" {
 			return nil, errors.New("text is required")
+		}
+		if p.Global && p.Project != "" {
+			return nil, errors.New("global and project exclude each other: a global memory belongs to no project")
 		}
 		if redact.IsFullyPrivate(p.Text) {
 			return nil, errors.New("text is entirely <private>; nothing to save")
