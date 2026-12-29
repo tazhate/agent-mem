@@ -4,6 +4,14 @@ All notable changes to amem. A version is the release date, `YYYY.MM.DD`, tagged
 `vYYYY.MM.DD`; a second release on the same day adds `.1`, `.2`. Any release may change
 config keys or the database schema; migrations run when the database is opened.
 
+## [Unreleased]
+
+### Fixed
+
+- A directory that became a git repository no longer keeps two projects: the one keyed by its
+  path is merged into the repository's project (memories, sessions, summaries, work state) the
+  next time the repository is used.
+
 ## [2026.11.14] - 2026-11-14
 
 ### Added
