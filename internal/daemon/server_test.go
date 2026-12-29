@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -629,5 +630,64 @@ func TestStartSummaryDisplay(t *testing.T) {
 	_, display, _, err = s.ingest(t.Context(), &event.Event{Runtime: "claude-code", NativeSession: "d2", Cwd: repo, Kind: event.SessionStart, Source: "startup", ID: event.NewID()}, true)
 	if err != nil || display == "" || strings.Contains(display, "\x1b") {
 		t.Fatalf("plain display: %v %q", err, display)
+	}
+}
+
+func TestRunAnswersWhileSpoolDrains(t *testing.T) {
+	s, repo := newServer(t, "on")
+	ev := func(kind event.Kind, ts int64) *event.Event {
+		return &event.Event{Runtime: "claude-code", NativeSession: "r", Cwd: repo, Kind: kind, ID: event.NewID(), TS: ts}
+	}
+	prompt := ev(event.Prompt, 1000)
+	prompt.Prompt = PrivateMarker
+	if err := SpoolAppend(s.cfg.SpoolPath(), prompt); err != nil {
+		t.Fatal(err)
+	}
+	// A writer still holding the spool file stalls the drain for as long as the test needs.
+	f, err := os.Open(s.cfg.SpoolPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx, true) }()
+	defer func() {
+		cancel()
+		f.Close()
+		<-done
+	}()
+	if !WaitReady(s.cfg, 5*time.Second) {
+		t.Fatal("daemon does not answer while the spool drains")
+	}
+
+	tool := ev(event.ToolPost, 2000)
+	tool.Tool = &event.Tool{Name: "Bash", Input: json.RawMessage(`{"command":"cat plan"}`), Output: "plan-content"}
+	live := make(chan error, 1)
+	go func() {
+		_, err := Call(s.cfg, &Request{Op: OpEvent, Event: tool}, 10*time.Second)
+		live <- err
+	}()
+	select {
+	case err := <-live:
+		t.Fatalf("live event overtook the spool: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-live; err != nil {
+		t.Fatal(err)
+	}
+	var dump string
+	if err := s.st.DB().QueryRow(`SELECT coalesce(group_concat(coalesce(input,'') || coalesce(output,''), '|'), '') FROM events`).Scan(&dump); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(dump, "plan-content") {
+		t.Fatalf("event of a private turn stored as public: %s", dump)
 	}
 }

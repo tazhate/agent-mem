@@ -4,6 +4,13 @@ All notable changes to amem. A version is the release date, `YYYY.MM.DD`, tagged
 `vYYYY.MM.DD`; a second release on the same day adds `.1`, `.2`. Any release may change
 config keys or the database schema; migrations run when the database is opened.
 
+## [Unreleased]
+
+### Fixed
+
+- The daemon answers as soon as it starts instead of after replaying the whole spool, so a
+  large spool no longer makes clients give up with "daemon did not answer".
+
 ## [2026.11.14] - 2026-11-14
 
 ### Added
