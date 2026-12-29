@@ -4,6 +4,21 @@ All notable changes to amem. A version is the release date, `YYYY.MM.DD`, tagged
 `vYYYY.MM.DD`; a second release on the same day adds `.1`, `.2`. Any release may change
 config keys or the database schema; migrations run when the database is opened.
 
+## [Unreleased]
+
+### Added
+
+- `memory_save` and `work_state` take an optional `project`: the name or key of an existing
+  project. An ambiguous name is an error that lists the keys.
+
+### Fixed
+
+- MCP calls honour the caller's working directory from `_meta` (`dumb-code/cwd`). dumb-code
+  runs one `amem mcp` process for all sessions, so everything saved through it used to land in
+  the project of the directory the process was started in.
+- `work_state` without a list name returns at most about 20 KB, latest lists first; lists that
+  do not fit are named only. Reading one list still returns it whole.
+
 ## [2026.11.14] - 2026-11-14
 
 ### Added
