@@ -8,8 +8,6 @@ config keys or the database schema; migrations run when the database is opened.
 
 ### Added
 
-### Added
-
 - `memory_save` and `work_state` take an optional `project`: the name or key of an existing
   project. An ambiguous name is an error that lists the keys.
 - `amem doctor` prints when the observer last succeeded and last failed, and fails with
