@@ -682,6 +682,71 @@ func TestSaveAndWorkByProjectName(t *testing.T) {
 	}
 }
 
+func TestProjectForAdoptsPreGitProject(t *testing.T) {
+	s, _ := newServer(t, "on")
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "proj")
+	sub := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	start := &event.Event{Runtime: "claude-code", NativeSession: "old", Cwd: dir, Kind: event.SessionStart, ID: event.NewID(), TS: 1}
+	if _, err := ingestCommit(s, ctx, start, false); err != nil {
+		t.Fatal(err)
+	}
+	plainID, _, err := s.projectFor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memID, _, err := s.st.InsertMemory(ctx, &store.Memory{ProjectID: plainID, Type: "gotcha", Title: "from before git init"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyID, err := s.st.EnsureProject(ctx, "legacy:proj", "proj", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.st.AppendWork(ctx, plainID, "todo", map[string]any{"task": "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", dir, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+
+	gitID, info, err := s.projectFor(ctx, sub) // not resolved before, so not cached as plain
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.Git || gitID == plainID {
+		t.Fatalf("resolved to %+v, id %d", info, gitID)
+	}
+	var memProject int64
+	if err := s.st.DB().QueryRow(`SELECT project_id FROM memories WHERE id = ?`, memID).Scan(&memProject); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := s.st.GetSession(ctx, "claude-code:old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lists, err := s.st.WorkLists(ctx, gitID, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if memProject != gitID || sess.ProjectID != gitID || len(lists) != 1 {
+		t.Fatalf("memory in %d, session in %d, %d lists; want project %d", memProject, sess.ProjectID, len(lists), gitID)
+	}
+	if again, _, err := s.projectFor(ctx, dir); err != nil || again != gitID {
+		t.Fatalf("directory still cached as plain resolves to %d, %v; want %d", again, err, gitID)
+	}
+	if id, err := s.st.EnsureProject(ctx, info.Root, "proj", info.Root); err != nil || id != gitID {
+		t.Fatalf("old key resolves to %d, %v; want %d", id, err, gitID)
+	}
+	var left int
+	if err := s.st.DB().QueryRow(`SELECT count(*) FROM projects WHERE id IN (?, ?)`, plainID, legacyID).Scan(&left); err != nil || left != 0 {
+		t.Fatalf("%d merged projects left, %v", left, err)
+	}
+}
+
 func TestRunAnswersWhileSpoolDrains(t *testing.T) {
 	s, repo := newServer(t, "on")
 	ev := func(kind event.Kind, ts int64) *event.Event {
