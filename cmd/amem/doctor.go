@@ -63,11 +63,24 @@ func cmdDoctor(args []string) int {
 		}
 		var stats struct {
 			Stats store.Stats `json:"stats"`
+			// Nil when the daemon predates it: such a daemon is checked as before, never failed
+			// for a field it cannot send.
+			Health       *store.ObserverHealth `json:"observer_health"`
+			PendingSince int64                 `json:"pending_since_ms"`
 		}
 		if err := daemon.CallData(cfg, daemon.OpStats, struct{}{}, &stats); err == nil {
 			st := stats.Stats
 			fmt.Printf("     memories %d, summaries %d, sessions %d, projects %d, events %d (pending %d), vectors %d\n",
 				st.Memories, st.Summaries, st.Sessions, st.Projects, st.Events, st.PendingEvents, st.Vectors)
+			if cfg.Observer.Enabled && stats.Health != nil {
+				info, verdict := observerStatus(*stats.Health, stats.PendingSince, time.Now())
+				for _, l := range info {
+					fmt.Printf("     %s\n", l)
+				}
+				if verdict != "" {
+					ok(false, "%s", verdict)
+				}
+			}
 		} else {
 			ok(false, "stats: %v", err)
 		}
@@ -140,4 +153,33 @@ func cmdDoctor(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// observerStatus describes the observer for `amem doctor`: informational lines about its
+// provider, and a verdict when work is piling up behind its failures. An idle period without
+// events is not an outage, and neither is a single rejected batch.
+func observerStatus(h store.ObserverHealth, pendingSince int64, now time.Time) (info []string, verdict string) {
+	age := func(ms int64) string {
+		switch {
+		case ms == 0:
+			return "never"
+		case now.Sub(time.UnixMilli(ms)) < time.Minute:
+			return "just now"
+		}
+		return now.Sub(time.UnixMilli(ms)).Round(time.Minute).String() + " ago"
+	}
+	info = append(info, fmt.Sprintf("observer last success %s, last failure %s", age(h.LastSuccess), age(h.LastFailure)))
+
+	paused := h.PausedUntil != 0 && now.Before(time.UnixMilli(h.PausedUntil))
+	switch {
+	case paused:
+		info = append(info, fmt.Sprintf("observer provider paused, next try in %s (%d failures in a row): %s",
+			time.UnixMilli(h.PausedUntil).Sub(now).Round(time.Minute), h.Failures, h.LastError))
+	case h.Failing(now):
+		info = append(info, fmt.Sprintf("observer provider failing (%d in a row): %s", h.Failures, h.LastError))
+	}
+	if h.Down(now, pendingSince) {
+		verdict = fmt.Sprintf("observer is down: events waiting since %s, no new memories are written", time.UnixMilli(pendingSince).Format("15:04 MST"))
+	}
+	return info, verdict
 }

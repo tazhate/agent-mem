@@ -663,5 +663,10 @@ func (e *Engine) startSummary(ctx context.Context, req Request) string {
 				clip(oneLine(m.Title), 90))
 		}
 	}
+	// New memories are not being written: say so where the user will see it.
+	if since, _ := e.st.PendingSince(ctx); e.st.ObserverHealth(ctx).Down(time.Now(), since) {
+		fmt.Fprintf(&b, "\n%s", p.paint(ansiRed, "warning: new memories are not being saved since "+
+			time.UnixMilli(since).Format("15:04")+" - run `amem doctor`"))
+	}
 	return b.String()
 }

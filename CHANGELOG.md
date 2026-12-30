@@ -4,6 +4,38 @@ All notable changes to amem. A version is the release date, `YYYY.MM.DD`, tagged
 `vYYYY.MM.DD`; a second release on the same day adds `.1`, `.2`. Any release may change
 config keys or the database schema; migrations run when the database is opened.
 
+## [Unreleased]
+
+### Fixed
+
+- An observer provider that is down (rate limits, 5xx, timeouts, a CLI that fails) is no longer
+  retried at the pace of the scans. Each session's batch still backs off on its own, 1 to 30
+  minutes, and after 3 retryable failures in a row across 2 or more sessions all calls pause:
+  one probe call runs after 2, 4, 8 and at most 15 minutes. A successful probe ends the pause,
+  and so does a probe whose answer blames the batch (the provider answered, so it is up). Once
+  the pause is open no session keeps a wait of its own, so the queue drains as soon as the
+  provider is back. Events stay queued for the whole outage, nothing is dropped or marked
+  processed, and the pause survives a daemon restart.
+- A probe cut short by the daemon stopping no longer counts as a failed probe. It used to
+  lengthen the pause and, when its error was not retryable, to leave the probe slot taken, so
+  the observer waited for a call that had already ended until the daemon restarted.
+- A CLI provider's error names the cause. `claude -p --output-format json` prints the cause
+  (`result`, `subtype`, `api_error_status`) after a long usage block, so cutting the output
+  to its first 300 characters showed only the usage; and a warning on stderr (claude's
+  connectors notice) replaced the real message on stdout. Both streams are now kept, bounded
+  to one line each, with secrets masked.
+
+### Added
+
+- `amem doctor` prints when the observer last succeeded and last failed, and fails with
+  `observer is down` when the provider is failing and events have been waiting for more than
+  30 minutes. Quiet hours are not an outage: a failing provider with nothing to write stays
+  green. A daemon older than this change is checked as before.
+- The session-start summary adds a red line under the same condition: "warning: new memories
+  are not being saved since HH:MM - run amem doctor".
+- `amem stats` has `observer_health` (last success, last failure, failures in a row, last
+  error, pause) and `pending_since_ms`. Older fields are unchanged.
+
 ## [2026.11.14] - 2026-11-14
 
 ### Added

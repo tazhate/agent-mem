@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/tazhate/agent-mem/internal/config"
+	"github.com/tazhate/agent-mem/internal/redact"
 )
 
 var httpClient = &http.Client{Timeout: 3 * time.Minute}
@@ -314,9 +315,7 @@ func (e *execProvider) Complete(ctx context.Context, req Request) (json.RawMessa
 		if errors.Is(err, exec.ErrNotFound) {
 			return nil, permanent(e.name, err)
 		}
-		// claude -p reports failures on stdout as JSON and leaves stderr empty.
-		msg := cmp.Or(strings.TrimSpace(stderr.String()), strings.TrimSpace(stdout.String()))
-		return nil, retryable(e.name, fmt.Errorf("%v: %.300s", err, msg))
+		return nil, retryable(e.name, fmt.Errorf("%v: %s", err, cliFailure(stdout.String(), stderr.String())))
 	}
 	text := stdout.String()
 	if usesOut {
@@ -333,7 +332,7 @@ func (e *execProvider) Complete(ctx context.Context, req Request) (json.RawMessa
 	if json.Unmarshal([]byte(strings.TrimSpace(text)), &wrapped) == nil {
 		switch {
 		case wrapped.IsError:
-			return nil, retryable(e.name, fmt.Errorf("cli reported error: %.300s", text))
+			return nil, retryable(e.name, fmt.Errorf("cli reported error: %s", cliFailure(text, stderr.String())))
 		case len(wrapped.StructuredOutput) > 0 && string(wrapped.StructuredOutput) != "null":
 			return wrapped.StructuredOutput, nil
 		case wrapped.Result != nil:
@@ -346,6 +345,64 @@ func (e *execProvider) Complete(ctx context.Context, req Request) (json.RawMessa
 	}
 	return raw, nil
 }
+
+// cliFailure says why a CLI failed. claude -p prints one JSON object on stdout whose cause
+// (result, subtype, API error status) comes after a long usage block, so the cause is picked
+// out instead of showing the head of the object. stderr is kept too: claude may put the only
+// real message there, and always prints a connectors warning there even when stdout has the
+// error, so neither stream may hide the other.
+func cliFailure(stdout, stderr string) string {
+	var parts []string
+	if out := strings.TrimSpace(stdout); out != "" {
+		parts = append(parts, cmp.Or(jsonCause(out), brief(out, 300)))
+	}
+	if note := strings.TrimSpace(stderr); note != "" {
+		parts = append(parts, brief(note, 200))
+	}
+	if len(parts) == 0 {
+		return "no output"
+	}
+	return secrets.Clean(strings.Join(parts, "; "))
+}
+
+// jsonCause is the readable cause of a JSON error envelope on a CLI's stdout, or "".
+func jsonCause(out string) string {
+	var env struct {
+		Result         *string `json:"result"`
+		Subtype        string  `json:"subtype"`
+		APIErrorStatus *int    `json:"api_error_status"`
+		APIErrorType   string  `json:"api_error_type"`
+	}
+	if json.Unmarshal([]byte(out), &env) != nil {
+		return ""
+	}
+	var b strings.Builder
+	if env.APIErrorStatus != nil {
+		fmt.Fprintf(&b, "api error %d", *env.APIErrorStatus)
+	}
+	if env.APIErrorType != "" {
+		fmt.Fprintf(&b, " %s", env.APIErrorType)
+	}
+	if env.Subtype != "" && env.Subtype != "success" {
+		fmt.Fprintf(&b, " (%s)", env.Subtype)
+	}
+	if env.Result != nil {
+		fmt.Fprintf(&b, ": %s", brief(*env.Result, 300))
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// brief makes CLI output fit one log line: one line, at most n runes.
+func brief(s string, n int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > n {
+		s = string(r[:n]) + "…"
+	}
+	return s
+}
+
+// secrets masks keys and tokens in what a CLI printed before it reaches the log.
+var secrets = redact.New(true)
 
 // Presets are ready-made exec commands for subscription CLIs.
 var Presets = map[string][]string{
