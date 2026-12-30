@@ -489,6 +489,7 @@ Rules:
 - facts: short atomic statements with concrete values (paths, versions, numbers, commands, error text).
 - files: the paths the memory is about.
 - If an EXISTING MEMORY is now wrong or outdated, put its id into "replaces" of the memory that supersedes it.
+- When an EXISTING todo was done, record what was done (as a change) and put that todo's id into its "replaces".
 - Never copy secrets, tokens or passwords.
 - Write titles, bodies and facts in ` + lang + `. Keep code, paths, commands and error messages verbatim.`
 }

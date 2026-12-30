@@ -74,9 +74,22 @@ type RecallConfig struct {
 	// VectorFloor is the cosine similarity that maps to zero relevance; it depends on the
 	// embedding model (unrelated texts sit around 0.2-0.4 for paraphrase-multilingual).
 	VectorFloor float64 `toml:"vector_floor"`
-	// FatigueAfter stops automatic injection of a memory shown this many times without ever
-	// being used; explicit search still finds it. 0 disables.
+	// FatigueAfter is the number of shows after which automatic injection of a memory depends on
+	// how much it is used: see ShowsPerUse. Explicit search still finds it. 0 disables.
 	FatigueAfter int `toml:"fatigue_after"`
+	// ShowsPerUse extends fatigue_after: a used memory is injected automatically only while it has
+	// at most this many shows per use (use_count * shows_per_use >= inject_count). One use still
+	// lifts a memory shown up to this many times. 0 disables, so a single use is enough forever.
+	// Decisions and preferences are exempt.
+	ShowsPerUse int `toml:"shows_per_use"`
+	// ErrorMinScore is the score an automatic injection on a tool failure has to reach; 0 falls back
+	// to min_score + 0.2. Error text is noisy, but long: its extra words dilute relevance, so a
+	// higher bar also drops exact matches. Above 0.6 a failure quoting a memory's title no longer
+	// recalls it.
+	ErrorMinScore float64 `toml:"error_min_score"`
+	// TodoTTLDays is how long an unused todo memory is injected automatically, counted from
+	// created_at or from its last use, whichever is later. 0 disables.
+	TodoTTLDays int `toml:"todo_ttl_days"`
 	// ImportedWeight scales the score of memories imported from another system (amem import)
 	// during automatic injection: 1 treats them like native ones, 0 never injects them.
 	// Explicit search is not affected.
@@ -155,6 +168,9 @@ func Default() *Config {
 			GlobalPreferences:   true,
 			VectorFloor:         0.40,
 			FatigueAfter:        10,
+			ShowsPerUse:         12,
+			ErrorMinScore:       0.55,
+			TodoTTLDays:         21,
 			ImportedWeight:      1,
 			StartSummary:        true,
 			StartSummaryItems:   5,
@@ -235,6 +251,16 @@ func (c *Config) validate() {
 	if w := c.Recall.ImportedWeight; math.IsNaN(w) || w < 0 || w > 1 {
 		warn("recall.imported_weight %v outside [0, 1]; using %v", w, d.Recall.ImportedWeight)
 		c.Recall.ImportedWeight = d.Recall.ImportedWeight
+	}
+	if c.Recall.ShowsPerUse < 0 {
+		c.Recall.ShowsPerUse = 0
+	}
+	if s := c.Recall.ErrorMinScore; math.IsNaN(s) || s < 0 {
+		warn("recall.error_min_score %v is negative; using %v", s, d.Recall.ErrorMinScore)
+		c.Recall.ErrorMinScore = d.Recall.ErrorMinScore
+	}
+	if c.Recall.TodoTTLDays < 0 {
+		c.Recall.TodoTTLDays = 0
 	}
 	if c.Embed.MaxChars <= 0 {
 		if c.Embed.MaxChars < 0 {

@@ -6,10 +6,22 @@ config keys or the database schema; migrations run when the database is opened.
 
 ## [Unreleased]
 
+### Changed
+
+- Automatic recall hides a memory after `recall.fatigue_after` shows unless it keeps
+  `use_count * recall.shows_per_use >= inject_count` (default `12`: one use pays for 12 shows).
+  Before, any memory shown that often without ever being used was hidden for good. Decisions and
+  preferences stay exempt. `0` restores the old rule.
+- A `todo` drops out of automatic recall 21 days after creation unless it was used since
+  (`recall.todo_ttl_days`). It stays in the database and in `memory_search`.
+
 ### Added
 
 - `memory_save` and `work_state` take an optional `project`: the name or key of an existing
   project. An ambiguous name is an error that lists the keys.
+- `recall.error_min_score` is the relevance floor for the tool-failure trigger (default `0.55`).
+  Before, the floor was `min_score + 0.2` (0.45 with the default `min_score`), which let memories
+  with a faint text match in on every failed command. `0` restores the old floor.
 
 ### Fixed
 
