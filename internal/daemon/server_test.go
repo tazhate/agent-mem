@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -678,6 +679,130 @@ func TestSaveAndWorkByProjectName(t *testing.T) {
 	}
 	if err := s.CallLocal(ctx, OpSave, SaveParams{Text: "n4", Cwd: home, Project: "/other/repo"}, &out); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestProjectForAdoptsPreGitProject(t *testing.T) {
+	s, _ := newServer(t, "on")
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "proj")
+	sub := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	start := &event.Event{Runtime: "claude-code", NativeSession: "old", Cwd: dir, Kind: event.SessionStart, ID: event.NewID(), TS: 1}
+	if _, err := ingestCommit(s, ctx, start, false); err != nil {
+		t.Fatal(err)
+	}
+	plainID, _, err := s.projectFor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memID, _, err := s.st.InsertMemory(ctx, &store.Memory{ProjectID: plainID, Type: "gotcha", Title: "from before git init"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyID, err := s.st.EnsureProject(ctx, "legacy:proj", "proj", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.st.AppendWork(ctx, plainID, "todo", map[string]any{"task": "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", dir, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+
+	gitID, info, err := s.projectFor(ctx, sub) // not resolved before, so not cached as plain
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.Git || gitID == plainID {
+		t.Fatalf("resolved to %+v, id %d", info, gitID)
+	}
+	var memProject int64
+	if err := s.st.DB().QueryRow(`SELECT project_id FROM memories WHERE id = ?`, memID).Scan(&memProject); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := s.st.GetSession(ctx, "claude-code:old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lists, err := s.st.WorkLists(ctx, gitID, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if memProject != gitID || sess.ProjectID != gitID || len(lists) != 1 {
+		t.Fatalf("memory in %d, session in %d, %d lists; want project %d", memProject, sess.ProjectID, len(lists), gitID)
+	}
+	if again, _, err := s.projectFor(ctx, dir); err != nil || again != gitID {
+		t.Fatalf("directory still cached as plain resolves to %d, %v; want %d", again, err, gitID)
+	}
+	if id, err := s.st.EnsureProject(ctx, info.Root, "proj", info.Root); err != nil || id != gitID {
+		t.Fatalf("old key resolves to %d, %v; want %d", id, err, gitID)
+	}
+	var left int
+	if err := s.st.DB().QueryRow(`SELECT count(*) FROM projects WHERE id IN (?, ?)`, plainID, legacyID).Scan(&left); err != nil || left != 0 {
+		t.Fatalf("%d merged projects left, %v", left, err)
+	}
+}
+
+func TestRunAnswersWhileSpoolDrains(t *testing.T) {
+	s, repo := newServer(t, "on")
+	ev := func(kind event.Kind, ts int64) *event.Event {
+		return &event.Event{Runtime: "claude-code", NativeSession: "r", Cwd: repo, Kind: kind, ID: event.NewID(), TS: ts}
+	}
+	prompt := ev(event.Prompt, 1000)
+	prompt.Prompt = PrivateMarker
+	if err := SpoolAppend(s.cfg.SpoolPath(), prompt); err != nil {
+		t.Fatal(err)
+	}
+	// A writer still holding the spool file stalls the drain for as long as the test needs.
+	f, err := os.Open(s.cfg.SpoolPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx, true) }()
+	defer func() {
+		cancel()
+		f.Close()
+		<-done
+	}()
+	if !WaitReady(s.cfg, 5*time.Second) {
+		t.Fatal("daemon does not answer while the spool drains")
+	}
+
+	tool := ev(event.ToolPost, 2000)
+	tool.Tool = &event.Tool{Name: "Bash", Input: json.RawMessage(`{"command":"cat plan"}`), Output: "plan-content"}
+	live := make(chan error, 1)
+	go func() {
+		_, err := Call(s.cfg, &Request{Op: OpEvent, Event: tool}, 10*time.Second)
+		live <- err
+	}()
+	select {
+	case err := <-live:
+		t.Fatalf("live event overtook the spool: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-live; err != nil {
+		t.Fatal(err)
+	}
+	var dump string
+	if err := s.st.DB().QueryRow(`SELECT coalesce(group_concat(coalesce(input,'') || coalesce(output,''), '|'), '') FROM events`).Scan(&dump); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(dump, "plan-content") {
+		t.Fatalf("event of a private turn stored as public: %s", dump)
 	}
 }
 

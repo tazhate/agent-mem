@@ -305,6 +305,10 @@ func (o *Observer) observe(ctx context.Context, prov provider.Provider, sess sto
 		return fmt.Errorf("observer output has no memories list: %.200s", raw)
 	}
 	drafts := *out.Memories
+	// The project may have been merged into another one while the model was answering.
+	if cur, err := o.st.GetSession(ctx, sess.ID); err == nil {
+		sess.ProjectID = cur.ProjectID
+	}
 	shown := map[int64]bool{}
 	for _, m := range existing {
 		shown[m.ID] = true
@@ -480,6 +484,9 @@ func (o *Observer) summarize(ctx context.Context, sid string) {
 		return
 	}
 	o.forget(key)
+	if cur, err := o.st.GetSession(ctx, sid); err == nil {
+		sess.ProjectID = cur.ProjectID // may have been merged while the model was answering
+	}
 	su.SessionID, su.ProjectID, su.ID = sid, sess.ProjectID, 0
 	su.CreatedAt = sess.LastEventAt
 	for _, f := range []*string{&su.Request, &su.Investigated, &su.Learned, &su.Completed, &su.NextSteps, &su.Notes} {
@@ -582,6 +589,7 @@ Rules:
 - facts: short atomic statements with concrete values (paths, versions, numbers, commands, error text).
 - files: the paths the memory is about.
 - If an EXISTING MEMORY is now wrong or outdated, put its id into "replaces" of the memory that supersedes it.
+- When an EXISTING todo was done, record what was done (as a change) and put that todo's id into its "replaces".
 - Never copy secrets, tokens or passwords.
 - Write titles, bodies and facts in ` + lang + `. Keep code, paths, commands and error messages verbatim.`
 }

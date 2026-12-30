@@ -6,6 +6,15 @@ config keys or the database schema; migrations run when the database is opened.
 
 ## [Unreleased]
 
+### Changed
+
+- Automatic recall hides a memory after `recall.fatigue_after` shows unless it keeps
+  `use_count * recall.shows_per_use >= inject_count` (default `12`: one use pays for 12 shows).
+  Before, any memory shown that often without ever being used was hidden for good. Decisions and
+  preferences stay exempt. `0` restores the old rule.
+- A `todo` drops out of automatic recall 21 days after creation unless it was used since
+  (`recall.todo_ttl_days`). It stays in the database and in `memory_search`.
+
 ### Added
 
 - `memory_save` and `work_state` take an optional `project`: the name or key of an existing
@@ -18,6 +27,9 @@ config keys or the database schema; migrations run when the database is opened.
   are not being saved since HH:MM - run amem doctor".
 - `amem stats` has `observer_health` (last success, last failure, failures in a row, last
   error, pause) and `pending_since_ms`. Older fields are unchanged.
+- `recall.error_min_score` is the relevance floor for the tool-failure trigger (default `0.55`).
+  Before, the floor was `min_score + 0.2` (0.45 with the default `min_score`), which let memories
+  with a faint text match in on every failed command. `0` restores the old floor.
 
 ### Fixed
 
@@ -42,6 +54,11 @@ config keys or the database schema; migrations run when the database is opened.
   to its first 300 characters showed only the usage; and a warning on stderr (claude's
   connectors notice) replaced the real message on stdout. Both streams are now kept, bounded
   to one line each, with secrets masked.
+- The daemon answers as soon as it starts instead of after replaying the whole spool, so a
+  large spool no longer makes clients give up with "daemon did not answer".
+- A directory that became a git repository no longer keeps two projects: the one keyed by its
+  path is merged into the repository's project (memories, sessions, summaries, work state) the
+  next time the repository is used.
 
 ## [2026.11.14] - 2026-11-14
 
