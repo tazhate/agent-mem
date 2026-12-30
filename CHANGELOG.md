@@ -19,6 +19,12 @@ config keys or the database schema; migrations run when the database is opened.
 - `work_state` without a list name returns at most about 20 KB, latest lists first; lists that
   do not fit are named only. Reading one list still returns it whole.
 
+### Changed
+
+- Deleting old events uses an index: 20-32 ms instead of 0.8-0.9 s under the write lock on a
+  database with 200k events. The index is built once, at the first start after the update.
+- Search is about 8% faster at p50 and allocates half as many bytes; results are the same.
+
 ## [2026.11.14] - 2026-11-14
 
 ### Added
