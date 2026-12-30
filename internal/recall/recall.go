@@ -182,8 +182,9 @@ func (e *Engine) Search(ctx context.Context, text string, scope store.Scope, lim
 	for _, s := range qstems {
 		idfSum += idf(s)
 	}
-	// The FTS candidate query only uses rare stems: a common stem matches tens of thousands of
-	// rows and makes bm25 sort them all, while adding almost nothing to ranking.
+	// The FTS candidate query only uses rare stems: the FTS stage walks every posting of every
+	// stem it is given, across all projects, so one stem found in half the memories costs more
+	// than the rest of the search together and adds almost nothing to ranking.
 	ftsStems := make([]string, 0, 8)
 	for _, s := range qstems {
 		if len(ftsStems) == 8 {
@@ -227,15 +228,25 @@ func (e *Engine) Search(ctx context.Context, text string, scope store.Scope, lim
 		}
 		have := map[string]bool{}
 		// Same text the FTS index sees (title, body, facts, file names, concepts, type), so a
-		// match the index found also counts toward relevance.
-		bases := make([]string, len(m.Files))
-		for i, f := range m.Files {
-			bases[i] = filepath.Base(f)
+		// match the index found also counts toward relevance. The fields are walked one by one:
+		// joining them into one string first copies the whole memory on every search, and the
+		// spaces between the fields split tokens the same way the field bounds do.
+		add := func(s string) {
+			stem.Words(s, func(t string) { have[stem.Word(t)] = true })
 		}
-		for _, t := range stem.Tokens(m.Title + " " + m.Body + " " + strings.Join(m.Facts, " ") + " " + strings.Join(m.Files, " ") + " " +
-			strings.Join(bases, " ") + " " + strings.Join(m.Concepts, " ") + " " + m.Type) {
-			have[stem.Word(t)] = true
+		add(m.Title)
+		add(m.Body)
+		for _, f := range m.Facts {
+			add(f)
 		}
+		for _, f := range m.Files {
+			add(f)
+			add(filepath.Base(f))
+		}
+		for _, c := range m.Concepts {
+			add(c)
+		}
+		add(m.Type)
 		var got float64
 		matched := 0
 		for _, s := range qstems {
