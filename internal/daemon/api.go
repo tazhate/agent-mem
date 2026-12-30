@@ -230,8 +230,23 @@ func (s *Server) api(ctx context.Context, op string, raw json.RawMessage) (any, 
 		return s.st.WorkLists(ctx, id, p.List, p.IncludeClosed)
 	case OpStats:
 		st, err := s.st.Stats(ctx)
-		return map[string]any{"version": Version, "stats": st, "recall_mode": s.cfg.Recall.Mode,
-			"embed": s.cfg.Embed.Kind, "observer": s.cfg.Observer.Enabled}, err
+		if err != nil {
+			return nil, err
+		}
+		out := map[string]any{"version": Version, "stats": st, "recall_mode": s.cfg.Recall.Mode,
+			"embed": s.cfg.Embed.Kind, "observer": s.cfg.Observer.Enabled}
+		// Optional fields: a daemon built without them must still answer an older client, and an
+		// older daemon answers a newer client without them.
+		if pending, err := s.st.PendingSince(ctx); err == nil && st.PendingEvents > 0 {
+			out["pending_since_ms"] = pending
+		}
+		for _, w := range s.workers {
+			if h, ok := w.(interface{ Health() store.ObserverHealth }); ok {
+				out["observer_health"] = h.Health()
+				break
+			}
+		}
+		return out, nil
 	case OpShadow:
 		return s.st.ShadowLog(ctx, time.Now().Add(-7*24*time.Hour).UnixMilli(), 200)
 	}

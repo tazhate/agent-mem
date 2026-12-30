@@ -6,7 +6,9 @@ Cross-session memory for AI agents: Claude Code, Codex, Gemini CLI, Cursor, Open
 
 What it does. Hooks send session events to a local daemon. Once per turn, the observer compresses them into short memories with a model of your choice. Recall hands the agent what it needs at the moment it needs it: at session start, on a prompt, before reading a file that has history, on a failed command, after compact. Search is local, p99 18 ms on 108k memories, so it can run often and never makes the agent wait.
 
-You see it too: when a session starts, Claude Code, Codex and Gemini CLI show a short summary of what amem knows about the project - how many memories, what the last session was about and where it stopped, open work, the latest few memories. Turn it off with `recall.start_summary = false`, or change the list length with `recall.start_summary_items`. In Claude Code the summary is colored; Codex and Gemini CLI get plain text. Set `recall.start_summary_color = false` or `NO_COLOR=1` for plain text everywhere.
+You see it too: when a session starts, Claude Code, Codex and Gemini CLI show a short summary of what amem knows about the project - how many memories, what the last session was about and where it stopped, open work, the latest few memories. Turn it off with `recall.start_summary = false`, or change the list length with `recall.start_summary_items`. In Claude Code the summary is colored; Codex and Gemini CLI get plain text. Set `recall.start_summary_color = false` or `NO_COLOR=1` for plain text everywhere. If the model behind the observer has been failing and events have been waiting for more than 30 minutes, the summary adds a red warning that new memories are not being saved.
+
+Automatic recall skips what is unlikely to help: a memory shown `recall.fatigue_after` times without being used once per `recall.shows_per_use` shows (default 12), a `todo` older than `recall.todo_ttl_days` (21) that was not used since, and on a failed command anything below `recall.error_min_score` (0.55). All three stay in explicit `memory_search`.
 
 The concept and the reasoning behind the design are in [DESIGN.md](DESIGN.md).
 
@@ -79,7 +81,7 @@ Switchover order:
 | `amem init [--yes] [flags]` | interactive setup; every answer also exists as a flag (`amem init -h`) |
 | `amem install <runtime\|detected> [--dry-run] [--uninstall] [--no-mcp]` | hooks and MCP for a runtime |
 | `amem import claude-mem [--dry-run] [--raw 30d\|all] [--project-map FILE]` | migrate from claude-mem |
-| `amem doctor [--probe]` | daemon, hooks, provider, embedder, spool, config problems; exits 1 on any FAIL |
+| `amem doctor [--probe]` | daemon, hooks, provider, embedder, spool, config problems; exits 1 on any FAIL. Also prints when the observer last wrote a memory, and fails with `observer is down` when its provider keeps failing while events wait |
 | `amem search [--project P\|all] [--type T] [-n N] [--json] query` | search, the way the agent sees it; flags may go anywhere |
 | `amem show 123 456` | full memories, including private ones (agents never get those) |
 | `amem save [--global] [--type T] [--title T] text` | manual note; `--global` makes it visible in every project |

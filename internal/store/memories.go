@@ -330,6 +330,12 @@ type Scope struct {
 	// Fatigue drops memories shown at least this many times without ever being used
 	// (automatic recall only; 0 = off). Decisions and preferences are exempt.
 	Fatigue int
+	// ShowsPerUse extends Fatigue: shown at least Fatigue times, a memory also has to keep
+	// use_count * ShowsPerUse >= inject_count. Counted only when Fatigue > 0.
+	ShowsPerUse int
+	// TodoBefore drops todo memories that were created before this unix ms time and not used
+	// since (automatic recall only; 0 = off).
+	TodoBefore int64
 	// Auto marks automatic recall, where recall.imported_weight applies; explicit search
 	// leaves it unset.
 	Auto bool
@@ -385,8 +391,17 @@ func (sc Scope) filters(b *strings.Builder, args *[]any) {
 	if sc.Fatigue > 0 {
 		// Decisions and preferences are rules the agent follows without fetching or citing them,
 		// so a zero use count says nothing about them; Durable's ordering already rotates them.
-		b.WriteString(` AND (m.type IN ('decision', 'preference') OR NOT (m.inject_count >= ? AND m.use_count = 0))`)
+		b.WriteString(` AND (m.type IN ('decision', 'preference') OR NOT (m.inject_count >= ? AND (m.use_count = 0`)
 		*args = append(*args, sc.Fatigue)
+		if sc.ShowsPerUse > 0 {
+			b.WriteString(` OR m.use_count * ? < m.inject_count`)
+			*args = append(*args, sc.ShowsPerUse)
+		}
+		b.WriteString(`)))`)
+	}
+	if sc.TodoBefore > 0 {
+		b.WriteString(` AND (m.type != 'todo' OR m.created_at >= ? OR m.last_used_at >= ?)`)
+		*args = append(*args, sc.TodoBefore, sc.TodoBefore)
 	}
 }
 

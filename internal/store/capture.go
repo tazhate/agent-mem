@@ -68,7 +68,29 @@ func (s *Store) AdoptLegacy(ctx context.Context, projectID int64, name string) (
 		name, projectID).Scan(&rivals); err != nil || rivals > 0 {
 		return false, err
 	}
-	return true, s.Write(ctx, func(tx *sql.Tx) error {
+	return true, s.mergeProject(ctx, projectID, legacyID)
+}
+
+// AdoptPlain merges the project a directory had before `git init` into its repository's project.
+// The old key stays as an alias, so the directory keeps its memory even if .git goes away again.
+func (s *Store) AdoptPlain(ctx context.Context, projectID int64, plainKey string) (bool, error) {
+	var plainID int64
+	err := s.db.QueryRowContext(ctx, `SELECT id FROM projects WHERE key = ?`, plainKey).Scan(&plainID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil || plainID == projectID {
+		return false, err
+	}
+	if err := s.mergeProject(ctx, projectID, plainID); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// mergeProject moves everything of project from into project to and leaves from's key as an alias.
+func (s *Store) mergeProject(ctx context.Context, to, from int64) error {
+	return s.Write(ctx, func(tx *sql.Tx) error {
 		for _, q := range []string{
 			`UPDATE memories SET project_id = ?1 WHERE project_id = ?2`,
 			`UPDATE sessions SET project_id = ?1 WHERE project_id = ?2`,
@@ -76,15 +98,15 @@ func (s *Store) AdoptLegacy(ctx context.Context, projectID int64, name string) (
 			`UPDATE work_entries SET project_id = ?1 WHERE project_id = ?2`,
 			`UPDATE project_aliases SET project_id = ?1 WHERE project_id = ?2`,
 		} {
-			if _, err := tx.ExecContext(ctx, q, projectID, legacyID); err != nil {
+			if _, err := tx.ExecContext(ctx, q, to, from); err != nil {
 				return err
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO project_aliases(alias, project_id)
-			SELECT key, ? FROM projects WHERE id = ?`, projectID, legacyID); err != nil {
+			SELECT key, ? FROM projects WHERE id = ?`, to, from); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `DELETE FROM projects WHERE id = ?`, legacyID)
+		_, err := tx.ExecContext(ctx, `DELETE FROM projects WHERE id = ?`, from)
 		return err
 	})
 }

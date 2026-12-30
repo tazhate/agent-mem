@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -678,5 +679,188 @@ func TestSaveAndWorkByProjectName(t *testing.T) {
 	}
 	if err := s.CallLocal(ctx, OpSave, SaveParams{Text: "n4", Cwd: home, Project: "/other/repo"}, &out); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestProjectForAdoptsPreGitProject(t *testing.T) {
+	s, _ := newServer(t, "on")
+	ctx := t.Context()
+	dir := filepath.Join(t.TempDir(), "proj")
+	sub := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	start := &event.Event{Runtime: "claude-code", NativeSession: "old", Cwd: dir, Kind: event.SessionStart, ID: event.NewID(), TS: 1}
+	if _, err := ingestCommit(s, ctx, start, false); err != nil {
+		t.Fatal(err)
+	}
+	plainID, _, err := s.projectFor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memID, _, err := s.st.InsertMemory(ctx, &store.Memory{ProjectID: plainID, Type: "gotcha", Title: "from before git init"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyID, err := s.st.EnsureProject(ctx, "legacy:proj", "proj", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.st.AppendWork(ctx, plainID, "todo", map[string]any{"task": "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", dir, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+
+	gitID, info, err := s.projectFor(ctx, sub) // not resolved before, so not cached as plain
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.Git || gitID == plainID {
+		t.Fatalf("resolved to %+v, id %d", info, gitID)
+	}
+	var memProject int64
+	if err := s.st.DB().QueryRow(`SELECT project_id FROM memories WHERE id = ?`, memID).Scan(&memProject); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := s.st.GetSession(ctx, "claude-code:old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lists, err := s.st.WorkLists(ctx, gitID, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if memProject != gitID || sess.ProjectID != gitID || len(lists) != 1 {
+		t.Fatalf("memory in %d, session in %d, %d lists; want project %d", memProject, sess.ProjectID, len(lists), gitID)
+	}
+	if again, _, err := s.projectFor(ctx, dir); err != nil || again != gitID {
+		t.Fatalf("directory still cached as plain resolves to %d, %v; want %d", again, err, gitID)
+	}
+	if id, err := s.st.EnsureProject(ctx, info.Root, "proj", info.Root); err != nil || id != gitID {
+		t.Fatalf("old key resolves to %d, %v; want %d", id, err, gitID)
+	}
+	var left int
+	if err := s.st.DB().QueryRow(`SELECT count(*) FROM projects WHERE id IN (?, ?)`, plainID, legacyID).Scan(&left); err != nil || left != 0 {
+		t.Fatalf("%d merged projects left, %v", left, err)
+	}
+}
+
+func TestRunAnswersWhileSpoolDrains(t *testing.T) {
+	s, repo := newServer(t, "on")
+	ev := func(kind event.Kind, ts int64) *event.Event {
+		return &event.Event{Runtime: "claude-code", NativeSession: "r", Cwd: repo, Kind: kind, ID: event.NewID(), TS: ts}
+	}
+	prompt := ev(event.Prompt, 1000)
+	prompt.Prompt = PrivateMarker
+	if err := SpoolAppend(s.cfg.SpoolPath(), prompt); err != nil {
+		t.Fatal(err)
+	}
+	// A writer still holding the spool file stalls the drain for as long as the test needs.
+	f, err := os.Open(s.cfg.SpoolPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx, true) }()
+	defer func() {
+		cancel()
+		f.Close()
+		<-done
+	}()
+	if !WaitReady(s.cfg, 5*time.Second) {
+		t.Fatal("daemon does not answer while the spool drains")
+	}
+
+	tool := ev(event.ToolPost, 2000)
+	tool.Tool = &event.Tool{Name: "Bash", Input: json.RawMessage(`{"command":"cat plan"}`), Output: "plan-content"}
+	live := make(chan error, 1)
+	go func() {
+		_, err := Call(s.cfg, &Request{Op: OpEvent, Event: tool}, 10*time.Second)
+		live <- err
+	}()
+	select {
+	case err := <-live:
+		t.Fatalf("live event overtook the spool: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-live; err != nil {
+		t.Fatal(err)
+	}
+	var dump string
+	if err := s.st.DB().QueryRow(`SELECT coalesce(group_concat(coalesce(input,'') || coalesce(output,''), '|'), '') FROM events`).Scan(&dump); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(dump, "plan-content") {
+		t.Fatalf("event of a private turn stored as public: %s", dump)
+	}
+}
+
+type healthWorker struct{ h *store.ObserverHealth }
+
+func (healthWorker) Run(context.Context)            {}
+func (healthWorker) Kick(string, event.Kind)        {}
+func (w healthWorker) Health() store.ObserverHealth { return *w.h }
+
+type plainWorker struct{}
+
+func (plainWorker) Run(context.Context)     {}
+func (plainWorker) Kick(string, event.Kind) {}
+
+func TestStatsCarriesObserverHealth(t *testing.T) {
+	s, repo := newServer(t, "on")
+	ctx := t.Context()
+
+	var base map[string]any
+	if err := s.CallLocal(ctx, OpStats, struct{}{}, &base); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"version", "stats", "recall_mode", "embed", "observer"} {
+		if _, ok := base[k]; !ok {
+			t.Fatalf("stats lost the field %q: %v", k, base)
+		}
+	}
+	if _, ok := base["observer_health"]; ok {
+		t.Fatalf("stats reports observer health with no observer: %v", base["observer_health"])
+	}
+	if _, ok := base["pending_since_ms"]; ok {
+		t.Fatalf("stats reports pending_since_ms with an empty queue: %v", base["pending_since_ms"])
+	}
+
+	h := &store.ObserverHealth{LastSuccess: 1000, LastFailure: 2000, Failures: 3, LastError: "api error 529", PausedSince: 1500, PausedUntil: 3000}
+	s.AddWorker(plainWorker{}) // the embedder, say: no health to report
+	s.AddWorker(healthWorker{h})
+	prompt := &event.Event{Runtime: "claude-code", NativeSession: "q", Cwd: repo, Kind: event.Prompt, ID: event.NewID(), Prompt: "something worth remembering"}
+	if _, _, _, err := s.ingest(ctx, prompt, true); err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := s.CallLocal(ctx, OpStats, struct{}{}, &out); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(out["observer_health"])
+	var got store.ObserverHealth
+	if err := json.Unmarshal(raw, &got); err != nil || got != *h {
+		t.Fatalf("observer_health = %s (%v), want %+v", raw, err, *h)
+	}
+	since, ok := out["pending_since_ms"].(float64)
+	if !ok || since <= 0 {
+		t.Fatalf("pending_since_ms = %v with one event waiting", out["pending_since_ms"])
+	}
+	// Old fields are untouched by the new ones.
+	for _, k := range []string{"version", "recall_mode", "embed", "observer"} {
+		if out[k] != base[k] {
+			t.Fatalf("stats field %q changed: %v -> %v", k, base[k], out[k])
+		}
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -37,17 +38,34 @@ type Observer struct {
 	prov    provider.Provider
 	provMu  sync.Mutex
 	provErr time.Time
+	hp      *health
 
+	// bmu guards backoff, fails and outages, which are read on every process and summarize.
+	// Health has its own lock and never holds it while calling into the observer, so the two
+	// are never taken together.
+	bmu     sync.Mutex
 	backoff map[string]time.Time
 	fails   map[string]int
+	// outages counts a key's retryable failures in a row, for the exponential wait: fails is
+	// left to the batches the model keeps rejecting, which alone may be given up.
+	outages map[string]int
+	// now is the clock of the retry waits; tests move it, production uses time.Now.
+	now func() time.Time
 	// red masks secrets in what the model writes back; captured input is already clean, but
 	// a model with tools (codex, gemini presets) can read files and quote them.
 	red *redact.Redactor
 }
 
 func New(st *store.Store, cfg config.ObserverConfig, rec *recall.Engine, log *slog.Logger) *Observer {
-	return &Observer{st: st, cfg: cfg, dataDir: config.Home(), rec: rec, log: log, kicks: make(chan kick, 256),
-		backoff: map[string]time.Time{}, fails: map[string]int{}}
+	o := &Observer{st: st, cfg: cfg, dataDir: config.Home(), rec: rec, log: log, kicks: make(chan kick, 256),
+		backoff: map[string]time.Time{}, fails: map[string]int{}, outages: map[string]int{}, now: time.Now}
+	o.hp = newHealth(context.Background(), st, log, func(h store.ObserverHealth) {
+		if err := st.SaveObserverHealth(context.Background(), h); err != nil {
+			log.Warn("observer health store", "err", err)
+		}
+	})
+	o.hp.now = func() time.Time { return o.now() }
+	return o
 }
 
 // SetDataDir places provider runtime files under the configured data directory.
@@ -59,6 +77,9 @@ func (o *Observer) SetDataDir(dir string) {
 
 // SetRedactor masks secrets in model output before it is stored.
 func (o *Observer) SetRedactor(r *redact.Redactor) { o.red = r }
+
+// Health is the provider state for `amem doctor` and the session-start summary.
+func (o *Observer) Health() store.ObserverHealth { return o.hp.snapshot() }
 
 func (o *Observer) clean(v string) string {
 	if o.red == nil {
@@ -147,7 +168,7 @@ func (o *Observer) scan(ctx context.Context) {
 
 // process sends complete turns of a session to the LLM. force also takes an unfinished turn.
 func (o *Observer) process(ctx context.Context, sid string, force bool) {
-	if !o.cfg.Enabled || time.Now().Before(o.backoff[sid]) {
+	if !o.cfg.Enabled || o.waiting(sid) {
 		return
 	}
 	evs, err := o.st.PendingEvents(ctx, sid, 2000)
@@ -199,7 +220,7 @@ func (o *Observer) process(ctx context.Context, sid string, force bool) {
 		return
 	}
 	for _, chunk := range chunks(turns, o.cfg.BatchChars) {
-		if err := o.observe(ctx, prov, sess, chunk); err != nil {
+		if err := o.observe(ctx, prov, sess, sid, chunk); err != nil {
 			if o.fail(sid, err) {
 				// Give up on this chunk (e.g. a turn the model keeps rejecting) so the session's
 				// later work is not blocked behind it forever.
@@ -223,16 +244,50 @@ func (o *Observer) process(ctx context.Context, sid string, force bool) {
 			return
 		}
 	}
-	delete(o.fails, sid)
-	delete(o.backoff, sid)
+	o.forget(sid)
 }
 
-func (o *Observer) observe(ctx context.Context, prov provider.Provider, sess store.Session, turns []turn) error {
+// errPaused is returned while the provider is paused: the batch stays queued untouched.
+var errPaused = errors.New("observer provider paused")
+
+// errCutOff marks a call that ended because the daemon's own context was cancelled, not because
+// the provider answered. Such a call says nothing about the provider.
+var errCutOff = errors.New("observer call cut off")
+
+// call runs one provider request and records how the provider behaved.
+func (o *Observer) call(ctx context.Context, prov provider.Provider, key string, req provider.Request) (json.RawMessage, error) {
+	if o.hp.blocked() {
+		return nil, errPaused
+	}
+	raw, err := prov.Complete(ctx, req)
+	if err != nil {
+		if ctx.Err() != nil {
+			// Not a provider verdict: release the probe, change nothing else.
+			o.hp.done()
+			return nil, fmt.Errorf("%w: %w", errCutOff, err)
+		}
+		opened := o.hp.failed(key, err)
+		if opened {
+			// This call opened the pause, which now sets the pace. The retry waits it replaces
+			// are dropped here, before fail could add one for this key on top of the pause.
+			o.dropOutageWaits()
+		}
+		return nil, err
+	}
+	if o.hp.ok() {
+		// A success ended the pause: the retry waits from before it must not keep their
+		// sessions back now that the provider answers.
+		o.dropOutageWaits()
+	}
+	return raw, nil
+}
+
+func (o *Observer) observe(ctx context.Context, prov provider.Provider, sess store.Session, sid string, turns []turn) error {
 	proj, _ := o.st.ProjectByID(ctx, sess.ProjectID)
 	existing := o.related(ctx, sess.ProjectID, turns)
 	user := renderBatch(proj.Name, turns, existing)
 	start := time.Now()
-	raw, err := prov.Complete(ctx, provider.Request{
+	raw, err := o.call(ctx, prov, sid, provider.Request{
 		System: systemPrompt(o.cfg.Language), User: user, Schema: memorySchema, SchemaName: "memories", MaxTokens: 4096,
 	})
 	if err != nil {
@@ -250,6 +305,10 @@ func (o *Observer) observe(ctx context.Context, prov provider.Provider, sess sto
 		return fmt.Errorf("observer output has no memories list: %.200s", raw)
 	}
 	drafts := *out.Memories
+	// The project may have been merged into another one while the model was answering.
+	if cur, err := o.st.GetSession(ctx, sess.ID); err == nil {
+		sess.ProjectID = cur.ProjectID
+	}
 	shown := map[int64]bool{}
 	for _, m := range existing {
 		shown[m.ID] = true
@@ -313,21 +372,66 @@ func (o *Observer) related(ctx context.Context, projectID int64, turns []turn) [
 // is skipped.
 const maxFailures = 6
 
-// fail records a failure with exponential backoff and reports whether to give up. Outages
-// (rate limits, network, provider down, timeouts) never give up: the batch waits, at most
-// 30 minutes between tries. Only output the model keeps getting wrong is skipped.
+// fail records a failure and reports whether to give up. Only output the model keeps getting
+// wrong is skipped, after its own exponential backoff. Outages (rate limits, network, provider
+// down, timeouts) never give up, and back off per key too: until the provider pause opens, this
+// key's next try is the only thing that holds its calls back. Once the pause is open it owns
+// the timing, so no session carries a wait of its own into the recovery.
 func (o *Observer) fail(key string, err error) bool {
-	o.fails[key]++
-	n := o.fails[key]
-	if n >= maxFailures && !retryable(err) {
+	if errors.Is(err, errPaused) || errors.Is(err, errCutOff) {
+		return false // nothing was attempted and nothing is logged: the pause has its own lines
+	}
+	outage := retryable(err)
+	if outage && o.hp.paused() {
+		o.log.Warn("observer call failed; the provider pause decides when to retry", "key", key, "err", err)
+		return false
+	}
+	o.bmu.Lock()
+	n := 1
+	if outage {
+		o.outages[key]++
+		n = o.outages[key]
+	} else {
+		o.fails[key]++
+		n = o.fails[key]
+	}
+	if !outage && n >= maxFailures {
 		delete(o.fails, key)
 		delete(o.backoff, key)
+		o.bmu.Unlock()
 		return true
 	}
 	wait := min(time.Duration(1<<min(n, 6))*30*time.Second, 30*time.Minute)
-	o.backoff[key] = time.Now().Add(wait)
+	o.backoff[key] = o.now().Add(wait)
+	o.bmu.Unlock()
 	o.log.Warn("observer call failed; will retry", "key", key, "retry_in", wait, "err", err)
 	return false
+}
+
+// forget clears a key's failures once it has gone through.
+func (o *Observer) forget(key string) {
+	o.bmu.Lock()
+	defer o.bmu.Unlock()
+	delete(o.fails, key)
+	delete(o.outages, key)
+	delete(o.backoff, key)
+}
+
+// dropOutageWaits forgets the retry waits of retryable failures: the provider is back, or the
+// pause has taken over the timing. Counts of batches the model keeps rejecting stay, or one bad
+// batch would get six more tries after every pause.
+func (o *Observer) dropOutageWaits() {
+	o.bmu.Lock()
+	defer o.bmu.Unlock()
+	clear(o.outages)
+	maps.DeleteFunc(o.backoff, func(key string, _ time.Time) bool { return o.fails[key] == 0 })
+}
+
+// waiting reports whether the key is still waiting out its last failure.
+func (o *Observer) waiting(key string) bool {
+	o.bmu.Lock()
+	defer o.bmu.Unlock()
+	return o.now().Before(o.backoff[key])
 }
 
 func (o *Observer) summarize(ctx context.Context, sid string) {
@@ -335,7 +439,7 @@ func (o *Observer) summarize(ctx context.Context, sid string) {
 		return
 	}
 	key := "summary:" + sid
-	if time.Now().Before(o.backoff[key]) {
+	if o.waiting(key) {
 		return
 	}
 	prompts, err := o.st.SessionPrompts(ctx, sid, 100)
@@ -367,7 +471,7 @@ func (o *Observer) summarize(ctx context.Context, sid string) {
 	if last != "" {
 		b.WriteString("\nLAST ASSISTANT MESSAGE:\n" + clip(last, 3000) + "\n")
 	}
-	raw, err := prov.Complete(ctx, provider.Request{System: summaryPrompt(o.cfg.Language), User: b.String(), Schema: summarySchema, SchemaName: "summary", MaxTokens: 2048})
+	raw, err := o.call(ctx, prov, key, provider.Request{System: summaryPrompt(o.cfg.Language), User: b.String(), Schema: summarySchema, SchemaName: "summary", MaxTokens: 2048})
 	var su store.Summary
 	if err == nil {
 		err = json.Unmarshal(raw, &su)
@@ -379,7 +483,10 @@ func (o *Observer) summarize(ctx context.Context, sid string) {
 		}
 		return
 	}
-	delete(o.fails, key)
+	o.forget(key)
+	if cur, err := o.st.GetSession(ctx, sid); err == nil {
+		sess.ProjectID = cur.ProjectID // may have been merged while the model was answering
+	}
 	su.SessionID, su.ProjectID, su.ID = sid, sess.ProjectID, 0
 	su.CreatedAt = sess.LastEventAt
 	for _, f := range []*string{&su.Request, &su.Investigated, &su.Learned, &su.Completed, &su.NextSteps, &su.Notes} {
@@ -482,6 +589,7 @@ Rules:
 - facts: short atomic statements with concrete values (paths, versions, numbers, commands, error text).
 - files: the paths the memory is about.
 - If an EXISTING MEMORY is now wrong or outdated, put its id into "replaces" of the memory that supersedes it.
+- When an EXISTING todo was done, record what was done (as a change) and put that todo's id into its "replaces".
 - Never copy secrets, tokens or passwords.
 - Write titles, bodies and facts in ` + lang + `. Keep code, paths, commands and error messages verbatim.`
 }

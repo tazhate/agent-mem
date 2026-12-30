@@ -311,3 +311,89 @@ func TestExecLingeringChildKeepsAnswer(t *testing.T) {
 		t.Fatalf("answer lost: %v %s", err, out)
 	}
 }
+
+// connectWarn is what claude -p prints on stderr whenever an API key or another auth source
+// is set. In the November outage it was the only text that reached the log.
+const connectWarn = "⚠ claude.ai connectors are disabled because ANTHROPIC_API_KEY or another auth source is set and takes precedence over your claude.ai login · Unset it to load your organization's connectors"
+
+func execScript(t *testing.T, body string) Provider {
+	t.Helper()
+	script := filepath.Join(t.TempDir(), "fake-cli")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\ncat > /dev/null\n"+body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return &execProvider{name: "claude-cli", command: []string{script}}
+}
+
+func TestExecFailureKeepsStdoutAndStderr(t *testing.T) {
+	// The real message is on stdout; stderr only carries claude's connectors warning.
+	p := execScript(t, `echo 'Error: not logged in · please run /login' >&2
+echo "Payment required: credit balance is too low"
+exit 1
+`)
+	_, err := p.Complete(t.Context(), Request{Schema: schema})
+	want := "claude-cli: exit status 1: Payment required: credit balance is too low; Error: not logged in"
+	if err == nil || !strings.HasPrefix(err.Error(), want) {
+		t.Fatalf("stdout cause hidden by stderr:\n got %q\nwant prefix %q", err, want)
+	}
+}
+
+func TestExecFailureJSONEnvelope(t *testing.T) {
+	// claude -p --output-format json on a failed call: the cause comes after a long usage
+	// block, far beyond any cut of the head. This is the December outage's log line.
+	p := execScript(t, `echo '{"duration_api_ms":0,"stop_reason":"stop_sequence","session_id":"c1c57a84-a5a3-423c-993b-3c97b7d0141c","total_cost_usd":0,"usage":{"output_tokens_details":{"thinking_tokens":0},"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0,"server_tool_use":{"web_search_requests":0}},"modelUsage":{"claude-haiku":{"inputTokens":0,"outputTokens":0}},"is_error":true,"num_turns":1,"subtype":"success","api_error_status":529,"api_error_type":"overloaded_error","result":"Overloaded","type":"result"}'
+exit 1
+`)
+	_, err := p.Complete(t.Context(), Request{Schema: schema})
+	want := "claude-cli: exit status 1: api error 529 overloaded_error: Overloaded"
+	if err == nil || err.Error() != want {
+		t.Fatalf("\n got %q\nwant %q", err, want)
+	}
+}
+
+func TestExecErrorEnvelopeOnExitZero(t *testing.T) {
+	// claude exits 0 and reports the failure inside the envelope.
+	p := execScript(t, `echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Credit balance is too low","usage":{"input_tokens":4200}}'
+`)
+	_, err := p.Complete(t.Context(), Request{Schema: schema})
+	want := "claude-cli: cli reported error: (error_during_execution): Credit balance is too low"
+	if err == nil || err.Error() != want {
+		t.Fatalf("\n got %q\nwant %q", err, want)
+	}
+}
+
+func TestExecFailureBothStreamsAndWarning(t *testing.T) {
+	// November form, end to end: stdout holds the cause, stderr the warning that used to
+	// replace it. The warning travels by variable: it holds an apostrophe.
+	t.Setenv("AMEM_TEST_WARN", connectWarn)
+	p := execScript(t, `echo "$AMEM_TEST_WARN" >&2
+echo "Invalid API key · Please run /login"
+exit 1
+`)
+	_, err := p.Complete(t.Context(), Request{Schema: schema})
+	got := err.Error()
+	if !strings.HasPrefix(got, "claude-cli: exit status 1: Invalid API key · Please run /login; ⚠ claude.ai connectors are disabled") {
+		t.Fatalf("cause or warning lost: %q", got)
+	}
+	if strings.Contains(got, "connectors are disabled because") && len(got) > 420 {
+		t.Fatalf("stderr not bounded: %d bytes", len(got))
+	}
+}
+
+func TestExecFailureMasksSecretsAndBoundsOutput(t *testing.T) {
+	p := execScript(t, `echo "ANTHROPIC_API_KEY=sk-ant-abcdefghijklmnopqrstuvwxyz0123 invalid" >&2
+echo "`+strings.Repeat("x", 5000)+` prompt echo"
+exit 1
+`)
+	_, err := p.Complete(t.Context(), Request{Schema: schema})
+	got := ""
+	if err != nil {
+		got = err.Error()
+	}
+	if strings.Contains(got, "sk-ant-abcdef") || !strings.Contains(got, "[REDACTED:") {
+		t.Fatalf("secret reached the error text: %q", got)
+	}
+	if len(got) > 420 {
+		t.Fatalf("output not bounded: %d bytes", len(got))
+	}
+}

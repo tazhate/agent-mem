@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -136,14 +137,15 @@ func (s *Server) Run(ctx context.Context, foreground bool) error {
 	defer os.Remove(sock)
 	context.AfterFunc(ctx, func() { ln.Close() })
 
-	s.drainSpool(ctx)
-
 	var wg sync.WaitGroup
-	for _, w := range s.workers {
-		wg.Go(func() { w.Run(ctx) })
-	}
 	wg.Go(func() { s.janitor(ctx) })
 	wg.Go(func() {
+		// A long spool must not hold up pings and searches. Live events still wait for it: handle
+		// drains first. Workers start after it, so the observer does not see half-replayed turns.
+		s.drainSpool(ctx)
+		for _, w := range s.workers {
+			wg.Go(func() { w.Run(ctx) })
+		}
 		// Hooks spool when they cannot reach us (startup races, restarts); pick that up quickly.
 		t := time.NewTicker(time.Second)
 		defer t.Stop()
@@ -403,14 +405,30 @@ func (s *Server) projectFor(ctx context.Context, cwd string) (int64, project.Inf
 		delete(s.adopting, id)
 		s.mu.Unlock()
 	}()
+	// Before AdoptLegacy: the plain twin has the same name and would count as its rival.
+	var plain bool
+	var plainErr error
+	if plainKey := filepath.Dir(info.Key); info.Git && filepath.Base(info.Key) == ".git" {
+		if plain, plainErr = s.st.AdoptPlain(ctx, id, plainKey); plainErr != nil {
+			s.log.Warn("adopt pre-git project", "key", plainKey, "err", plainErr)
+		}
+		if plain {
+			s.mu.Lock()
+			s.projects[plainKey] = id // cwds resolved before `git init` are still cached
+			s.mu.Unlock()
+			s.log.Info("adopted pre-git project", "name", info.Name, "key", plainKey)
+		}
+	}
 	merged, err := s.st.AdoptLegacy(ctx, id, info.Name)
-	if err == nil && merged {
+	if err == nil && merged && plainErr == nil {
 		s.mu.Lock()
 		s.adopted[id] = true // only a real merge counts; a declined one (rival project) is retried
 		s.mu.Unlock()
 	}
 	if merged {
 		s.log.Info("adopted imported project", "name", info.Name, "key", info.Key)
+	}
+	if merged || plain {
 		for _, w := range s.workers {
 			w.Kick("", event.Reindex) // vector index caches project ids
 		}
