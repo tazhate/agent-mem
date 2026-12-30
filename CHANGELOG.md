@@ -18,6 +18,8 @@ config keys or the database schema; migrations run when the database is opened.
   the project of the directory the process was started in.
 - `work_state` without a list name returns at most about 20 KB, latest lists first; lists that
   do not fit are named only. Reading one list still returns it whole.
+- The daemon answers as soon as it starts instead of after replaying the whole spool, so a
+  large spool no longer makes clients give up with "daemon did not answer".
 - A directory that became a git repository no longer keeps two projects: the one keyed by its
   path is merged into the repository's project (memories, sessions, summaries, work state) the
   next time the repository is used.

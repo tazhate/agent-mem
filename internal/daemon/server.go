@@ -137,14 +137,15 @@ func (s *Server) Run(ctx context.Context, foreground bool) error {
 	defer os.Remove(sock)
 	context.AfterFunc(ctx, func() { ln.Close() })
 
-	s.drainSpool(ctx)
-
 	var wg sync.WaitGroup
-	for _, w := range s.workers {
-		wg.Go(func() { w.Run(ctx) })
-	}
 	wg.Go(func() { s.janitor(ctx) })
 	wg.Go(func() {
+		// A long spool must not hold up pings and searches. Live events still wait for it: handle
+		// drains first. Workers start after it, so the observer does not see half-replayed turns.
+		s.drainSpool(ctx)
+		for _, w := range s.workers {
+			wg.Go(func() { w.Run(ctx) })
+		}
 		// Hooks spool when they cannot reach us (startup races, restarts); pick that up quickly.
 		t := time.NewTicker(time.Second)
 		defer t.Stop()
