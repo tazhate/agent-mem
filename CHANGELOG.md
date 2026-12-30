@@ -6,8 +6,28 @@ config keys or the database schema; migrations run when the database is opened.
 
 ## [Unreleased]
 
+### Added
+
+### Added
+
+- `memory_save` and `work_state` take an optional `project`: the name or key of an existing
+  project. An ambiguous name is an error that lists the keys.
+- `amem doctor` prints when the observer last succeeded and last failed, and fails with
+  `observer is down` when the provider is failing and events have been waiting for more than
+  30 minutes. Quiet hours are not an outage: a failing provider with nothing to write stays
+  green. A daemon older than this change is checked as before.
+- The session-start summary adds a red line under the same condition: "warning: new memories
+  are not being saved since HH:MM - run amem doctor".
+- `amem stats` has `observer_health` (last success, last failure, failures in a row, last
+  error, pause) and `pending_since_ms`. Older fields are unchanged.
+
 ### Fixed
 
+- MCP calls honour the caller's working directory from `_meta` (`dumb-code/cwd`). dumb-code
+  runs one `amem mcp` process for all sessions, so everything saved through it used to land in
+  the project of the directory the process was started in.
+- `work_state` without a list name returns at most about 20 KB, latest lists first; lists that
+  do not fit are named only. Reading one list still returns it whole.
 - An observer provider that is down (rate limits, 5xx, timeouts, a CLI that fails) is no longer
   retried at the pace of the scans. Each session's batch still backs off on its own, 1 to 30
   minutes, and after 3 retryable failures in a row across 2 or more sessions all calls pause:
@@ -24,17 +44,6 @@ config keys or the database schema; migrations run when the database is opened.
   to its first 300 characters showed only the usage; and a warning on stderr (claude's
   connectors notice) replaced the real message on stdout. Both streams are now kept, bounded
   to one line each, with secrets masked.
-
-### Added
-
-- `amem doctor` prints when the observer last succeeded and last failed, and fails with
-  `observer is down` when the provider is failing and events have been waiting for more than
-  30 minutes. Quiet hours are not an outage: a failing provider with nothing to write stays
-  green. A daemon older than this change is checked as before.
-- The session-start summary adds a red line under the same condition: "warning: new memories
-  are not being saved since HH:MM - run amem doctor".
-- `amem stats` has `observer_health` (last success, last failure, failures in a row, last
-  error, pause) and `pending_since_ms`. Older fields are unchanged.
 
 ## [2026.11.14] - 2026-11-14
 
