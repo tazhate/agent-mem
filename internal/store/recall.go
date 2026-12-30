@@ -276,6 +276,8 @@ type WorkList struct {
 	State map[string]any `json:"state,omitempty"`
 	Items []WorkItem     `json:"items,omitempty"`
 	Open  bool           `json:"open"`
+	// UpdatedAt is the time of the last entry, in unix milliseconds.
+	UpdatedAt int64 `json:"updated_at,omitempty"`
 }
 
 func AppendWorkTx(ctx context.Context, tx *sql.Tx, projectID int64, list string, fields map[string]any, ts int64, origin, originID string) (bool, error) {
@@ -301,7 +303,7 @@ func (s *Store) AppendWork(ctx context.Context, projectID int64, list string, fi
 // WorkLists folds the append-only log: later keys win, null clears a key, status done/dropped
 // closes a task (or the whole list when set on list state).
 func (s *Store) WorkLists(ctx context.Context, projectID int64, list string, includeClosed bool) ([]WorkList, error) {
-	q := `SELECT list, fields FROM work_entries WHERE project_id IS ?`
+	q := `SELECT list, fields, created_at FROM work_entries WHERE project_id IS ?`
 	args := []any{nullInt(projectID)}
 	if list != "" {
 		q += ` AND list = ?`
@@ -316,12 +318,14 @@ func (s *Store) WorkLists(ctx context.Context, projectID int64, list string, inc
 		state map[string]any
 		tasks map[string]map[string]any
 		order []string
+		last  int64
 	}
 	lists := map[string]*acc{}
 	var order []string
 	for rows.Next() {
 		var name, raw string
-		if err := rows.Scan(&name, &raw); err != nil {
+		var ts int64
+		if err := rows.Scan(&name, &raw, &ts); err != nil {
 			return nil, err
 		}
 		var f map[string]any
@@ -334,6 +338,7 @@ func (s *Store) WorkLists(ctx context.Context, projectID int64, list string, inc
 			lists[name] = a
 			order = append(order, name)
 		}
+		a.last = max(a.last, ts)
 		target := a.state
 		if t, ok := f["task"].(string); ok && t != "" {
 			if a.tasks[t] == nil {
@@ -360,7 +365,7 @@ func (s *Store) WorkLists(ctx context.Context, projectID int64, list string, inc
 	var out []WorkList
 	for _, name := range order {
 		a := lists[name]
-		wl := WorkList{List: name, State: a.state}
+		wl := WorkList{List: name, State: a.state, UpdatedAt: a.last}
 		openTasks := 0
 		for _, t := range a.order {
 			f := a.tasks[t]

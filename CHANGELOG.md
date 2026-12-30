@@ -17,9 +17,19 @@ config keys or the database schema; migrations run when the database is opened.
 
 ### Added
 
+- `memory_save` and `work_state` take an optional `project`: the name or key of an existing
+  project. An ambiguous name is an error that lists the keys.
 - `recall.error_min_score` is the relevance floor for the tool-failure trigger (default `0.55`).
   Before, the floor was `min_score + 0.2` (0.45 with the default `min_score`), which let memories
   with a faint text match in on every failed command. `0` restores the old floor.
+
+### Fixed
+
+- MCP calls honour the caller's working directory from `_meta` (`dumb-code/cwd`). dumb-code
+  runs one `amem mcp` process for all sessions, so everything saved through it used to land in
+  the project of the directory the process was started in.
+- `work_state` without a list name returns at most about 20 KB, latest lists first; lists that
+  do not fit are named only. Reading one list still returns it whole.
 
 ## [2026.11.14] - 2026-11-14
 
