@@ -266,3 +266,61 @@ func TestRetryableChain(t *testing.T) {
 		t.Fatal("all-permanent chain must be able to give up")
 	}
 }
+
+type merging struct {
+	fake
+	merge func()
+}
+
+func (m *merging) Complete(ctx context.Context, r provider.Request) (json.RawMessage, error) {
+	m.merge()
+	return m.fake.Complete(ctx, r)
+}
+
+func TestObserveFollowsProjectMerge(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	plain, err := st.EnsureProject(ctx, "/r", "r", "/r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, err := st.EnsureProject(ctx, "/r/.git", "r", "/r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid, now := "claude-code:s", time.Now().UnixMilli()
+	if err := st.Write(ctx, func(tx *sql.Tx) error {
+		if _, _, _, err := st.TouchSession(ctx, tx, sid, "claude-code", "s", plain, "/r", "", true, 1); err != nil {
+			return err
+		}
+		for _, e := range []store.EventRow{
+			{SessionID: sid, Turn: 1, Kind: "prompt", Input: "why does the hook time out", TS: now + 1},
+			{SessionID: sid, Turn: 1, Kind: "tool_fail", Tool: "Bash", Input: `{"command":"npm install"}`, Error: "timeout", TS: now + 2},
+			{SessionID: sid, Turn: 1, Kind: "turn_end", Output: "Raised the timeout to 60s.", TS: now + 3},
+		} {
+			if _, err := st.InsertEvent(ctx, tx, e); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f := &merging{fake: fake{resp: `{"memories":[{"type":"gotcha","title":"hook needs 60s","body":"","facts":[],"files":[],"replaces":[]}]}`}}
+	f.merge = func() {
+		if ok, err := st.AdoptPlain(ctx, repo, "/r"); err != nil || !ok {
+			t.Errorf("merge: %v %v", ok, err)
+		}
+	}
+	o := New(st, config.Default().Observer, recall.New(st, config.Default().Recall, nil), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	o.SetProvider(f)
+	o.process(ctx, sid, false)
+	mems, err := st.SessionMemories(ctx, sid, 10)
+	if err != nil || len(mems) != 1 || mems[0].ProjectID != repo {
+		t.Fatalf("memories = %+v, %v; want one in project %d", mems, err, repo)
+	}
+}
