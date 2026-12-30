@@ -176,6 +176,15 @@ This is the main difference from claude-mem. Search is local, so it can run on e
 Rules for every trigger:
 
 - **Threshold.** Nothing relevant means nothing gets injected. An empty injection beats noise.
+  The tool-failure trigger has its own floor, `recall.error_min_score` (0.55): a failed command
+  matches too much text by accident, so the common floor lets in memories with a faint match.
+- **Fatigue.** After `recall.fatigue_after` shows a memory has to keep `use_count * recall.shows_per_use >= inject_count`
+  (default 12: one use pays for 12 shows). Before, the first 10 shows without a use hid it for good,
+  which removed memories the agent did use, just rarely. Decisions and preferences are exempt: they
+  are followed without being fetched or cited, so their `use_count` says nothing.
+- **Stale todos.** A `todo` leaves automatic recall after `recall.todo_ttl_days` (21) unless it was
+  used since. It stays in the database and in `memory_search`; the observer turns a finished one
+  into a `change`.
 - **Per-session dedup.** A record shown once is not shown again (the `injections` table).
 - **Total budget per session.** After, say, 6k tokens of injections the threshold goes up.
 - **Index format as in claude-mem**, because that part works well: `#4821 gotcha infra: Vault sealed - scripts silently fall back to the file (~60t)`. The agent fetches details through MCP `memory_get`.

@@ -8,6 +8,8 @@ What it does. Hooks send session events to a local daemon. Once per turn, the ob
 
 You see it too: when a session starts, Claude Code, Codex and Gemini CLI show a short summary of what amem knows about the project - how many memories, what the last session was about and where it stopped, open work, the latest few memories. Turn it off with `recall.start_summary = false`, or change the list length with `recall.start_summary_items`. In Claude Code the summary is colored; Codex and Gemini CLI get plain text. Set `recall.start_summary_color = false` or `NO_COLOR=1` for plain text everywhere.
 
+Automatic recall skips what is unlikely to help: a memory shown `recall.fatigue_after` times without being used once per `recall.shows_per_use` shows (default 12), a `todo` older than `recall.todo_ttl_days` (21) that was not used since, and on a failed command anything below `recall.error_min_score` (0.55). All three stay in explicit `memory_search`.
+
 The concept and the reasoning behind the design are in [DESIGN.md](DESIGN.md).
 
 ## Installation

@@ -78,7 +78,8 @@ func (e *Engine) Recall(ctx context.Context, req Request) (Result, error) {
 		strict = 1.5
 	}
 	// Automatic injection skips memories that were shown again and again without being used.
-	scope := store.Scope{ProjectID: req.ProjectID, Fatigue: e.cfg.FatigueAfter, Auto: true}
+	scope := e.autoScope(req.ProjectID)
+	scope.Auto = true
 	switch ev.Kind {
 	case event.SessionStart:
 		if ev.Source == "compact" {
@@ -142,8 +143,8 @@ func (e *Engine) Recall(ctx context.Context, req Request) (Result, error) {
 		if err != nil {
 			return Result{}, err
 		}
-		// Error text is noisy (paths, generic words like "failed"); demand a clearly better match.
-		picked := pick(hits, seen, (e.cfg.MinScore+0.2)*strict, e.cfg.ErrorLimit)
+		// Error text is noisy (paths, generic words like "failed"): demand a clearly better match.
+		picked := pick(hits, seen, e.errorMinScore()*strict, e.cfg.ErrorLimit)
 		return render("error", "This failure looks like something seen before", picked), nil
 	case event.SubagentStart:
 		if ev.Prompt == "" {
@@ -221,8 +222,7 @@ func (e *Engine) Search(ctx context.Context, text string, scope store.Scope, lim
 	for _, m := range mems {
 		// Vector hits come from an index that may lag behind supersede/private changes.
 		if m.SupersededBy != 0 || m.Private || (!scope.All && m.ProjectID != scope.ProjectID && m.ProjectID != 0) ||
-			(len(scope.Types) > 0 && !slices.Contains(scope.Types, m.Type)) ||
-			(scope.Fatigue > 0 && m.InjectCount >= scope.Fatigue && m.UseCount == 0) {
+			(len(scope.Types) > 0 && !slices.Contains(scope.Types, m.Type)) || tired(m, scope) || stale(m, scope.TodoBefore) {
 			continue
 		}
 		have := map[string]bool{}
@@ -257,6 +257,46 @@ func (e *Engine) Search(ctx context.Context, text string, scope store.Scope, lim
 	}
 	slices.SortFunc(out, func(a, b Scored) int { return cmp.Compare(b.Score, a.Score) })
 	return out[:min(len(out), limit)], nil
+}
+
+// errorMinScore is the bar for recall on a tool failure; unset, it stays the old min_score + 0.2.
+func (e *Engine) errorMinScore() float64 {
+	if e.cfg.ErrorMinScore > 0 {
+		return e.cfg.ErrorMinScore
+	}
+	return e.cfg.MinScore + 0.2
+}
+
+// autoScope is the scope of automatic injection: memories tired by use and stale todos stay out.
+func (e *Engine) autoScope(projectID int64) store.Scope {
+	return store.Scope{ProjectID: projectID, Fatigue: e.cfg.FatigueAfter, ShowsPerUse: e.cfg.ShowsPerUse,
+		TodoBefore: todoBefore(e.cfg.TodoTTLDays)}
+}
+
+func todoBefore(days int) int64 {
+	if days <= 0 {
+		return 0
+	}
+	return time.Now().Add(-time.Duration(days) * 24 * time.Hour).UnixMilli()
+}
+
+// stale reports whether a todo is too old to inject automatically: created before the cutoff and
+// not used since. Same rule as Scope.filters.
+func stale(m *store.Memory, before int64) bool {
+	return before > 0 && m.Type == "todo" && m.CreatedAt < before && m.LastUsedAt < before
+}
+
+// tired reports whether automatic recall skips a memory shown Fatigue times without proving
+// useful: never used, or with more than ShowsPerUse shows per use. Same rule as Scope.filters;
+// decisions and preferences are exempt.
+func tired(m *store.Memory, scope store.Scope) bool {
+	if scope.Fatigue <= 0 || m.InjectCount < scope.Fatigue || m.Type == "decision" || m.Type == "preference" {
+		return false
+	}
+	if m.UseCount == 0 {
+		return true
+	}
+	return scope.ShowsPerUse > 0 && m.UseCount*scope.ShowsPerUse < m.InjectCount
 }
 
 func pick(hits []Scored, seen map[int64]bool, minScore float64, limit int) []Scored {
@@ -310,7 +350,7 @@ func (e *Engine) sessionStart(ctx context.Context, req Request, seen map[int64]b
 		}
 		b.WriteString("\n")
 	}
-	durable, err := e.st.Durable(ctx, store.Scope{ProjectID: req.ProjectID, Fatigue: e.cfg.FatigueAfter}, 30)
+	durable, err := e.st.Durable(ctx, e.autoScope(req.ProjectID), 30)
 	if err != nil {
 		return Result{}, err
 	}
@@ -320,7 +360,7 @@ func (e *Engine) sessionStart(ctx context.Context, req Request, seen map[int64]b
 	if e.cfg.ImportedWeight < 1 {
 		recentLimit *= 3
 	}
-	recent, err := e.st.Recent(ctx, store.Scope{ProjectID: req.ProjectID, Fatigue: e.cfg.FatigueAfter}, recentLimit)
+	recent, err := e.st.Recent(ctx, e.autoScope(req.ProjectID), recentLimit)
 	if err != nil {
 		return Result{}, err
 	}
@@ -381,6 +421,9 @@ func (e *Engine) sessionState(ctx context.Context, req Request) (Result, error) 
 		b.WriteString("Recorded in this session:\n")
 	}
 	for _, m := range mems {
+		if stale(m, todoBefore(e.cfg.TodoTTLDays)) {
+			continue
+		}
 		line := Line(m)
 		if b.Len()+len(line) > budget {
 			break
@@ -654,7 +697,8 @@ func (e *Engine) startSummary(ctx context.Context, req Request) string {
 			b.WriteString("\n" + p.paint(ansiYellow, "open work:") + " " + clip(strings.Join(parts, ", "), 120))
 		}
 	}
-	recent, err := e.st.Recent(ctx, store.Scope{ProjectID: req.ProjectID}, max(e.cfg.StartSummaryItems, 1))
+	// The summary lists what is new, so stale todos stay out; fatigue does not apply to it.
+	recent, err := e.st.Recent(ctx, store.Scope{ProjectID: req.ProjectID, TodoBefore: todoBefore(e.cfg.TodoTTLDays)}, max(e.cfg.StartSummaryItems, 1))
 	if err == nil && len(recent) > 0 {
 		b.WriteString("\n" + p.paint(ansiDim, "recent:"))
 		for _, m := range recent {
