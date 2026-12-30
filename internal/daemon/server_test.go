@@ -805,3 +805,62 @@ func TestRunAnswersWhileSpoolDrains(t *testing.T) {
 		t.Fatalf("event of a private turn stored as public: %s", dump)
 	}
 }
+
+type healthWorker struct{ h *store.ObserverHealth }
+
+func (healthWorker) Run(context.Context)            {}
+func (healthWorker) Kick(string, event.Kind)        {}
+func (w healthWorker) Health() store.ObserverHealth { return *w.h }
+
+type plainWorker struct{}
+
+func (plainWorker) Run(context.Context)     {}
+func (plainWorker) Kick(string, event.Kind) {}
+
+func TestStatsCarriesObserverHealth(t *testing.T) {
+	s, repo := newServer(t, "on")
+	ctx := t.Context()
+
+	var base map[string]any
+	if err := s.CallLocal(ctx, OpStats, struct{}{}, &base); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"version", "stats", "recall_mode", "embed", "observer"} {
+		if _, ok := base[k]; !ok {
+			t.Fatalf("stats lost the field %q: %v", k, base)
+		}
+	}
+	if _, ok := base["observer_health"]; ok {
+		t.Fatalf("stats reports observer health with no observer: %v", base["observer_health"])
+	}
+	if _, ok := base["pending_since_ms"]; ok {
+		t.Fatalf("stats reports pending_since_ms with an empty queue: %v", base["pending_since_ms"])
+	}
+
+	h := &store.ObserverHealth{LastSuccess: 1000, LastFailure: 2000, Failures: 3, LastError: "api error 529", PausedSince: 1500, PausedUntil: 3000}
+	s.AddWorker(plainWorker{}) // the embedder, say: no health to report
+	s.AddWorker(healthWorker{h})
+	prompt := &event.Event{Runtime: "claude-code", NativeSession: "q", Cwd: repo, Kind: event.Prompt, ID: event.NewID(), Prompt: "something worth remembering"}
+	if _, _, _, err := s.ingest(ctx, prompt, true); err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := s.CallLocal(ctx, OpStats, struct{}{}, &out); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(out["observer_health"])
+	var got store.ObserverHealth
+	if err := json.Unmarshal(raw, &got); err != nil || got != *h {
+		t.Fatalf("observer_health = %s (%v), want %+v", raw, err, *h)
+	}
+	since, ok := out["pending_since_ms"].(float64)
+	if !ok || since <= 0 {
+		t.Fatalf("pending_since_ms = %v with one event waiting", out["pending_since_ms"])
+	}
+	// Old fields are untouched by the new ones.
+	for _, k := range []string{"version", "recall_mode", "embed", "observer"} {
+		if out[k] != base[k] {
+			t.Fatalf("stats field %q changed: %v -> %v", k, base[k], out[k])
+		}
+	}
+}

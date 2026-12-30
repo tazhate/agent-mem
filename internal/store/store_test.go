@@ -283,3 +283,55 @@ func TestResumedSessionNotResummarized(t *testing.T) {
 		t.Fatalf("unsummarized: %v %v", err, ids)
 	}
 }
+
+func TestObserverHealthSurvivesReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "h.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	if h := s.ObserverHealth(ctx); h != (ObserverHealth{}) {
+		t.Fatalf("fresh store is not healthy: %+v", h)
+	}
+	want := ObserverHealth{LastSuccess: 1000, LastFailure: 2000, Failures: 7, LastError: "api error 529", PausedUntil: 3000}
+	if err := s.SaveObserverHealth(ctx, want); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if got := s.ObserverHealth(ctx); got != want {
+		t.Fatalf("health after reopen:\n got %+v\nwant %+v", got, want)
+	}
+	// A damaged record must not poison the daemon.
+	s.SetMeta(ctx, "observer_health", "not json")
+	if got := s.ObserverHealth(ctx); got != (ObserverHealth{}) {
+		t.Fatalf("damaged record loaded: %+v", got)
+	}
+}
+
+func TestPendingSinceIsTheOldestWaitingEvent(t *testing.T) {
+	s := open(t)
+	ctx := t.Context()
+	if ts, err := s.PendingSince(ctx); err != nil || ts != 0 {
+		t.Fatalf("empty queue: %d %v, want 0", ts, err)
+	}
+	s.Write(ctx, func(tx *sql.Tx) error {
+		s.InsertEvent(ctx, tx, EventRow{SessionID: "a", Kind: "prompt", Input: "q", TS: 5000})
+		s.InsertEvent(ctx, tx, EventRow{SessionID: "b", Kind: "prompt", Input: "q", TS: 9000})
+		return nil
+	})
+	ts, err := s.PendingSince(ctx)
+	if err != nil || ts != 5000 {
+		t.Fatalf("pending since %d %v, want 5000", ts, err)
+	}
+	s.MarkProcessed(ctx, []int64{1})
+	if ts, _ := s.PendingSince(ctx); ts != 9000 {
+		t.Fatalf("pending since after one processed = %d, want 9000", ts)
+	}
+}

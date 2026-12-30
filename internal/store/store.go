@@ -5,12 +5,14 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -159,6 +161,65 @@ func (s *Store) Stats(ctx context.Context) (Stats, error) {
 		(SELECT count(*) FROM summaries), (SELECT count(*) FROM vectors)`).
 		Scan(&st.Projects, &st.Sessions, &st.Events, &st.PendingEvents, &st.Memories, &st.Summaries, &st.Vectors)
 	return st, err
+}
+
+// ObserverHealth is what the observer remembers about its provider between restarts. Times are
+// unix milliseconds, 0 when unknown.
+type ObserverHealth struct {
+	LastSuccess int64  `json:"last_success_ms"`
+	LastFailure int64  `json:"last_failure_ms"`
+	Failures    int    `json:"failures"` // in a row, since the last success
+	LastError   string `json:"last_error,omitempty"`
+	PausedUntil int64  `json:"paused_until_ms,omitempty"`
+	PausedSince int64  `json:"paused_since_ms,omitempty"`
+	OutageFails int    `json:"outage_fails,omitempty"` // failures since the provider went down
+	PauseN      int    `json:"pause_n,omitempty"`      // failed probes since it went down
+}
+
+// Failing reports whether the provider is failing right now: failures in a row newer than the
+// last success, or a pause that is still running. Shared by `amem doctor` and the
+// session-start summary, so the two never disagree.
+func (h ObserverHealth) Failing(now time.Time) bool {
+	if h.PausedUntil != 0 && now.Before(time.UnixMilli(h.PausedUntil)) {
+		return true
+	}
+	return h.Failures > 0 && h.LastFailure > h.LastSuccess
+}
+
+// Stalled is how long events may wait behind a failing observer before it counts as an
+// outage. Quiet hours without events are not one, and a healthy observer flushes a batch
+// within a minute or two of the turn ending.
+const Stalled = 30 * time.Minute
+
+// Down reports whether work is piling up behind the failing provider: the observer is failing
+// and events have been waiting too long.
+func (h ObserverHealth) Down(now time.Time, pendingSince int64) bool {
+	return h.Failing(now) && pendingSince != 0 && now.Sub(time.UnixMilli(pendingSince)) > Stalled
+}
+
+// ObserverHealth loads the saved state; an unknown or damaged record counts as healthy.
+func (s *Store) ObserverHealth(ctx context.Context) ObserverHealth {
+	var h ObserverHealth
+	raw, err := s.Meta(ctx, "observer_health")
+	if err == nil {
+		_ = json.Unmarshal([]byte(raw), &h)
+	}
+	return h
+}
+
+func (s *Store) SaveObserverHealth(ctx context.Context, h ObserverHealth) error {
+	raw, err := json.Marshal(h)
+	if err != nil {
+		return err
+	}
+	return s.SetMeta(ctx, "observer_health", string(raw))
+}
+
+// PendingSince is the time of the oldest unprocessed event, 0 when the queue is empty.
+func (s *Store) PendingSince(ctx context.Context) (int64, error) {
+	var ts sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT min(ts) FROM events WHERE processed = 0`).Scan(&ts)
+	return ts.Int64, err
 }
 
 // backfillFileBases fills memory_files.base for rows created before the column existed.
