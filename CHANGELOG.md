@@ -14,6 +14,9 @@ config keys or the database schema; migrations run when the database is opened.
   preferences stay exempt. `0` restores the old rule.
 - A `todo` drops out of automatic recall 21 days after creation unless it was used since
   (`recall.todo_ttl_days`). It stays in the database and in `memory_search`.
+- Deleting old events uses an index: 20-32 ms instead of 0.8-0.9 s under the write lock on a
+  database with 200k events. The index is built once, at the first start after the update.
+- Search is about 8% faster at p50 and allocates half as many bytes; results are the same.
 
 ### Added
 
@@ -59,12 +62,6 @@ config keys or the database schema; migrations run when the database is opened.
 - A directory that became a git repository no longer keeps two projects: the one keyed by its
   path is merged into the repository's project (memories, sessions, summaries, work state) the
   next time the repository is used.
-
-### Changed
-
-- Deleting old events uses an index: 20-32 ms instead of 0.8-0.9 s under the write lock on a
-  database with 200k events. The index is built once, at the first start after the update.
-- Search is about 8% faster at p50 and allocates half as many bytes; results are the same.
 
 ## [2026.11.14] - 2026-11-14
 
